@@ -1,0 +1,26 @@
+# 依赖与产物
+node_modules/
+.pnpm-store/
+__pycache__/
+*.pyc
+
+# 用户数据与密钥
+config.toml
+config.local.toml
+*.key
+*.pem
+.env
+.env.*
+
+# 临时与日志
+.tmp/
+*.log
+*.zstd
+Thumbs.db
+.DS_Store
+
+# 测试产物
+dsh-scene-indicator/node_modules/
+
+# 打包产物
+dist/

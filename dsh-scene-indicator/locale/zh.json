@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "场景指示器",
+    "description": "在输入框下方显示当前会话的场景徽章（读取工作区 状态.md 的「当前场景」）。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-scene-indicator
+      name: '@local/dsh-scene-indicator'

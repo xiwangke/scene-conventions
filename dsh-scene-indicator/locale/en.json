@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Scene indicator",
+    "description": "Displays the active conversation's current scene from 状态.md as a chip under the composer.",
+    "detail": "docs/DETAIL.md"
+  }
+}
