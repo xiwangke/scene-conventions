@@ -42,16 +42,40 @@ a { color: #4f7cff; }
   <input type="checkbox" id="injectEnabled">
 </div>
 <div class="field">
+  <div><label>仅新会话首条注入（省 token）</label><div class="hint">一个会话只在第一条消息注入一次，之后每轮零 token；会话内切场景由 AI 按协议自行读场景文件。关闭＝每轮刷新（v0.6 行为，状态文件每轮更新时每轮追加快照）</div></div>
+  <input type="checkbox" id="injectOncePerSession">
+</div>
+<div class="field">
   <div><label>注入字节上限</label><div class="hint">场景文件超过则截断注入（1024–65536）</div></div>
   <input type="number" id="maxSceneBytes" min="1024" max="65536" step="1024">
 </div>
 <div class="field">
-  <div><label>状态文件注入</label><div class="hint">场景头部声明「状态文件」时，把进度/交接/最近操作对象一并注入。状态文件每轮更新，打开＝每轮刷新一条快照（代价换新会话自带前因后果）</div></div>
+  <div><label>状态文件注入</label><div class="hint">场景头部声明「状态文件」时，把进度/交接/最近操作对象随会话首条快照注入（跨会话接力）。状态文件虽每轮更新，但会话内不重复注入、不重复计费</div></div>
   <input type="checkbox" id="includeStateFile">
 </div>
 <div class="field">
-  <div><label>状态文件字节上限</label><div class="hint">状态文件超过则截断注入（512–32768）</div></div>
+  <div><label>状态文件字节上限</label><div class="hint">状态文件超过则截断注入（512–32768；默认 16384）</div></div>
   <input type="number" id="maxStateBytes" min="512" max="32768" step="512">
+</div>
+<div class="field">
+  <div><label>命中日志</label><div class="hint">「会话锁」出现时向 ~/.dsh/scene-hits.jsonl 追加一行（北京时间/场景），体检统计场景使用频率用；只写一行、不联网</div></div>
+  <input type="checkbox" id="hitLogEnabled">
+</div>
+<div class="field">
+  <div><label>问答留痕（强制落盘）</label><div class="hint">每轮结束向 ~/.dsh/scene-qa.jsonl 追加一行（问题前 80 字/回答前 160 字，1MB 轮转）——不依赖模型，保证每轮有原始记录</div></div>
+  <input type="checkbox" id="qaLogEnabled">
+</div>
+<div class="field">
+  <div><label>轮数提示阈值</label><div class="hint">达到后注入温和提醒（0=关；30 轮的强提醒写死不随此开关关闭）</div></div>
+  <input type="number" id="maxTurnsPerSession" min="0" max="100" step="1">
+</div>
+<div class="field">
+  <div><label>场景文件预算（字符）</label><div class="hint">体检按此诊断超限（1024–16384），超限走压缩工单</div></div>
+  <input type="number" id="sceneBudgetBytes" min="1024" max="16384" step="512">
+</div>
+<div class="field">
+  <div><label>状态文件预算（字符）</label><div class="hint">体检按此诊断超限（2048–32768），超限走压缩工单</div></div>
+  <input type="number" id="stateBudgetBytes" min="2048" max="32768" step="512">
 </div>
 <div class="field">
   <div><label>徽章轮询间隔（毫秒）</label><div class="hint">徽章数据多久刷新一次（5000–300000）</div></div>
@@ -71,9 +95,15 @@ const api = location.origin + '/dsh-scene-indicator/settings/api';
 const els = {
   badgeEnabled: document.getElementById('badgeEnabled'),
   injectEnabled: document.getElementById('injectEnabled'),
+  injectOncePerSession: document.getElementById('injectOncePerSession'),
   maxSceneBytes: document.getElementById('maxSceneBytes'),
   includeStateFile: document.getElementById('includeStateFile'),
   maxStateBytes: document.getElementById('maxStateBytes'),
+  hitLogEnabled: document.getElementById('hitLogEnabled'),
+  qaLogEnabled: document.getElementById('qaLogEnabled'),
+  maxTurnsPerSession: document.getElementById('maxTurnsPerSession'),
+  sceneBudgetBytes: document.getElementById('sceneBudgetBytes'),
+  stateBudgetBytes: document.getElementById('stateBudgetBytes'),
   pollMs: document.getElementById('pollMs'),
   save: document.getElementById('save'),
   msg: document.getElementById('msg'),
@@ -98,9 +128,15 @@ async function refresh() {
     const s = await getJson('/state');
     els.badgeEnabled.checked = s.config.badgeEnabled;
     els.injectEnabled.checked = s.config.injectEnabled;
+    els.injectOncePerSession.checked = s.config.injectOncePerSession;
     els.maxSceneBytes.value = s.config.maxSceneBytes;
     els.includeStateFile.checked = s.config.includeStateFile;
     els.maxStateBytes.value = s.config.maxStateBytes;
+    els.hitLogEnabled.checked = s.config.hitLogEnabled;
+    els.qaLogEnabled.checked = s.config.qaLogEnabled;
+    els.maxTurnsPerSession.value = s.config.maxTurnsPerSession;
+    els.sceneBudgetBytes.value = s.config.sceneBudgetBytes;
+    els.stateBudgetBytes.value = s.config.stateBudgetBytes;
     els.pollMs.value = s.config.pollMs;
     els.path.textContent = s.config.path;
     els.apiLink.href = location.origin + '/dsh-scene-indicator/api/state';
@@ -122,9 +158,15 @@ els.save.addEventListener('click', async () => {
       body: JSON.stringify({
         badgeEnabled: els.badgeEnabled.checked,
         injectEnabled: els.injectEnabled.checked,
+        injectOncePerSession: els.injectOncePerSession.checked,
         maxSceneBytes: els.maxSceneBytes.value,
         includeStateFile: els.includeStateFile.checked,
         maxStateBytes: els.maxStateBytes.value,
+        hitLogEnabled: els.hitLogEnabled.checked,
+        qaLogEnabled: els.qaLogEnabled.checked,
+        maxTurnsPerSession: els.maxTurnsPerSession.value,
+        sceneBudgetBytes: els.sceneBudgetBytes.value,
+        stateBudgetBytes: els.stateBudgetBytes.value,
         pollMs: els.pollMs.value,
       }),
     });

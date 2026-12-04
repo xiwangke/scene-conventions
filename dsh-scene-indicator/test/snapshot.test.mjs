@@ -1,17 +1,25 @@
 /**
- * dsh-scene-indicator 宿主侧快照逻辑回归测试。
+ * dsh-scene-indicator 宿主侧快照逻辑回归测试（v0.9：会话锁模型）。
  * 运行：ELECTRON_RUN_AS_NODE=1 "<DSH 可执行文件>" test/snapshot.test.mjs
- * （DSH 的可执行文件即 Electron 本体；普通 node 也可跑，逻辑不依赖宿主。）
+ * （普通 node 也可跑，逻辑不依赖宿主。）
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const mod = await import(new URL('../index.js', import.meta.url).href);
-const { parseStatus, buildSceneSnapshot } = mod;
+const {
+  sessionDirPath, sessionFilePath, safeSessionFileName, parseSessionFile, readSessionLock,
+  cleanStaleSessionFiles, buildJudgeNote, buildLockState, buildUsageMeter, buildNudgeText,
+  extractSceneKeywords, buildKeywordMap, buildDriftText, buildQaLine, qaLogPath,
+  rotateIfOversize, buildArchiveMove, compressTicketPath, buildCompressNote,
+  listSceneFiles, diffSceneFiles, buildChangesText, hitsPath, formatBeijing, buildHitLine,
+  snapshotOnce, buildLockSnapshot, messageText,
+} = mod;
 
 const ROOT = mkdtempSync(join(tmpdir(), 'dsh-scene-test-'));
 mkdirSync(join(ROOT, 'scenes'), { recursive: true });
+mkdirSync(join(ROOT, '会话'), { recursive: true });
 
 let pass = 0;
 let fail = 0;
@@ -20,137 +28,178 @@ function ok(cond, label) {
   else { fail++; console.log('FAIL ' + label); }
 }
 
-// ---- parseStatus ----
-const now = new Date();
-const fresh = now.toISOString().slice(0, 16).replace('T', ' ');
-const stale = new Date(Date.now() - 25 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ');
+// ---- v0.9：会话锁文件 ----
+ok(safeSessionFileName('session_abc-123') === 'session_abc-123', 'safeSessionFileName 保留安全字符');
+ok(safeSessionFileName('a/b\\c:d*e?f"g<h>i|j') === 'a_b_c_d_e_f_g_h_i_j', 'safeSessionFileName 替换非法字符');
+ok(sessionFilePath(ROOT, 's1').startsWith(join(ROOT, '会话')), 'sessionFilePath 落在 会话/ 目录');
 
-const listStyle = [
-  '- 本轮场景：做饭',
-  '- 本轮依据：关键词「番茄炒蛋」',
-  `- 本轮时间：${fresh}`,
+const lockText = ['- 场景：做饭', '- 依据：关键词「番茄炒蛋」', '- 时间：2026-12-02 10:00'].join('\n');
+let p = parseSessionFile(lockText);
+ok(p && p.scene === '做饭' && p.basis === '关键词「番茄炒蛋」' && p.time === '2026-12-02 10:00', 'parseSessionFile 解析三行');
+ok(parseSessionFile('只有一句闲话') === null, 'parseSessionFile 无场景行返回 null');
+ok(parseSessionFile('') === null, 'parseSessionFile 空文本返回 null');
+
+writeFileSync(sessionFilePath(ROOT, 's1'), lockText, 'utf8');
+ok(readSessionLock(ROOT, 's1') === '做饭', 'readSessionLock 读到场景名');
+ok(readSessionLock(ROOT, 's2') === null, 'readSessionLock 无文件返回 null');
+ok(readSessionLock(ROOT, '') === null, 'readSessionLock 空会话 id 返回 null');
+
+// 清理：15 天未动的锁文件被删
+writeFileSync(sessionFilePath(ROOT, 's-old'), lockText, 'utf8');
+const oldTime = new Date(Date.now() - 16 * 24 * 3600 * 1000);
+utimesSync(sessionFilePath(ROOT, 's-old'), oldTime, oldTime);
+const removed = cleanStaleSessionFiles(ROOT);
+ok(removed.includes('s-old.md'), 'cleanStaleSessionFiles 删 15 天未动锁文件');
+ok(!removed.includes('s1.md'), 'cleanStaleSessionFiles 保留新锁文件');
+ok(cleanStaleSessionFiles(join(ROOT, '无此目录')).length === 0, 'cleanStaleSessionFiles 目录不存在返回空');
+
+// ---- v0.9：判定提示与锁状态 ----
+ok(buildJudgeNote('', '会话/s1.md').includes('尚未判定') && buildJudgeNote('', '会话/s1.md').includes('会话/s1.md'),
+  'buildJudgeNote 未判定版含三档判定与路径占位');
+ok(buildJudgeNote('做饭', '会话/s1.md').includes('已锁定场景：做饭') && buildJudgeNote('做饭', '会话/s1.md').includes('绝不切换场景'),
+  'buildJudgeNote 锁定版含锁定与硬拦');
+// ---- v0.10：单向上锁（_通用 未定态可升级） ----
+ok(buildJudgeNote('_通用', '会话/s1.md').includes('暂锁') && buildJudgeNote('_通用', '会话/s1.md').includes('升级判定')
+  && !buildJudgeNote('_通用', '会话/s1.md').includes('绝不切换场景'),
+  'buildJudgeNote _通用 锁版：升级判定、无「绝不切换」');
+ok(buildLockState('_通用', '会话/s1.md').includes('暂锁') && buildLockState('_通用', '会话/s1.md').includes('升级'),
+  'buildLockState _通用 暂锁版');
+ok(buildLockState('', '会话/s1.md').includes('尚未判定'), 'buildLockState 未判定');
+ok(buildLockState('做饭', '会话/s1.md').includes('本会话锁定场景：做饭'), 'buildLockState 锁定');
+
+// ---- v0.9：用量表 / nudge / 留痕 ----
+const meter = buildUsageMeter(3000, 8000, { sceneBudgetBytes: 4096, stateBudgetBytes: 10240 });
+ok(meter.includes('状态文件 8000/10240') && meter.includes('场景文件 3000/4096'), 'buildUsageMeter 双文件占比');
+ok(buildUsageMeter(3000, null).includes('场景文件') && !buildUsageMeter(3000, null).includes('状态文件'),
+  'buildUsageMeter 无状态文件只报场景');
+
+ok(buildNudgeText(10, 20) === '', 'nudge 未到阈值空');
+ok(buildNudgeText(20, 20).includes('建议提醒') && buildNudgeText(20, 20).includes('20'), 'nudge 温和措辞');
+ok(buildNudgeText(30, 20).includes('必须提醒'), 'nudge ≥30 强措辞');
+ok(buildNudgeText(20, 0) === '', 'nudge 阈值 0=关（软阈值不触发）');
+ok(buildNudgeText(30, 0).includes('必须提醒'), 'nudge 硬阈值 30 不随开关关闭');
+
+// ---- v0.9：偏离词表 ----
+const kw = extractSceneKeywords('## 触发\n- **关键词**：番茄炒蛋、火候，蒸鱼；米饭/面食\n\n## 回答方式\n…');
+ok(kw.includes('番茄炒蛋') && kw.includes('火候') && kw.includes('蒸鱼') && kw.includes('米饭'), 'extractSceneKeywords 顿号/逗号/分号/斜杠分隔');
+ok(kw.filter((k) => k === '番茄炒蛋').length === 1, 'extractSceneKeywords 去重');
+ok(extractSceneKeywords('## 触发\n- **关键词**：炒、炖、蒸\n').includes('蒸') === false, 'extractSceneKeywords 单字词项剔除（防误伤，如「炒」会命中「吵架」）');
+ok(extractSceneKeywords('没有关键词行').length === 0, 'extractSceneKeywords 无关键词行返回空');
+
+const kwMap = new Map([['做饭', ['番茄炒蛋', '火候']], ['报税', ['报税', '个税']]]);
+ok(buildDriftText('番茄炒蛋怎么做', '做饭', kwMap) === '', 'drift 含本场景词不拦截');
+ok(buildDriftText('帮我算个税', '做饭', kwMap).includes('报税'), 'drift 命中其他场景词项拦截');
+ok(buildDriftText('随便聊聊', '做饭', kwMap) === '', 'drift 无命中不拦截');
+ok(buildDriftText('帮我算个税', '', kwMap) === '', 'drift 无锁不拦截');
+// ---- v0.10：锁=_通用 报升级候选 ----
+ok(buildDriftText('帮我算个税', '_通用', kwMap).includes('疑似升级候选') && buildDriftText('帮我算个税', '_通用', kwMap).includes('报税'),
+  'drift 锁=_通用 报升级候选');
+ok(!buildDriftText('帮我算个税', '_通用', kwMap).includes('疑似偏离'), 'drift 锁=_通用 不报偏离');
+ok(buildDriftText('随便聊聊', '_通用', kwMap) === '', 'drift 锁=_通用 无命中不报');
+
+const qa = JSON.parse(buildQaLine(Date.parse('2026-12-02T02:00:00Z'), '做饭', 3, ' 问'.repeat(100), ' 答'.repeat(200), 'done'));
+ok(qa.t === '2026-12-02 10:00:00', 'buildQaLine 北京时间');
+ok(qa.scene === '做饭' && qa.turn === 3 && qa.reason === 'done', 'buildQaLine 字段');
+ok(qa.q.length === 81 && qa.q.endsWith('…'), 'buildQaLine 截断带省略号（q≤80 字 + …）');
+ok(qa.a.length === 161 && qa.a.endsWith('…'), 'buildQaLine 截断带省略号（a≤160 字 + …）');
+const qa2 = JSON.parse(buildQaLine(Date.now(), '', 1, '短', '短答', { kind: 'stop' }));
+ok(qa2.reason === '{"kind":"stop"}', 'buildQaLine 对象 reason 转 JSON 文本');
+
+ok(qaLogPath().includes('scene-qa.jsonl'), 'qaLogPath 指向 DSH_HOME 下 jsonl');
+
+// 轮转
+const rt = join(ROOT, 'rotate-test.jsonl');
+writeFileSync(rt, 'x'.repeat(2000), 'utf8');
+ok(rotateIfOversize(rt, 1024) === true && statSync(rt + '.1').size > 0, 'rotateIfOversize 超限轮转成 .1');
+writeFileSync(rt, '小文件', 'utf8');
+ok(rotateIfOversize(rt, 1024) === false, 'rotateIfOversize 未超限不轮转');
+
+// ---- v0.9：流水自动归档 ----
+const stateOk = [
+  '## 骨架段（常驻）',
+  '目标：测试',
   '',
-  '当前场景：报税',
-  '依据：用户点名',
-  '更新时间：2026-11-17 09:00',
+  '## 最近操作对象',
+  '- 2026-12-02 10:00 第一条',
+  '- 2026-12-02 09:00 第二条',
+  '- 2026-12-02 08:00 第三条',
 ].join('\n');
-let p = parseStatus(listStyle);
-ok(p && p.scene === '做饭' && p.basis === '关键词「番茄炒蛋」' && p.sticky === '报税', 'parseStatus 列表格式+本轮新鲜');
-p = parseStatus(listStyle.replace(`本轮时间：${fresh}`, `本轮时间：${stale}`));
-ok(p && p.scene === '报税', 'parseStatus 本轮过期注入回落粘性');
-ok(p && p.badgeScene === '做饭' && p.badgeSource === 'turn' && p.badgeFresh === false,
-  'v0.6 徽章：本轮过期仍显示本轮，不按时间回落');
-p = parseStatus('当前场景：旅行\n依据：关键词「将军山」\n更新时间：2026-11-17 10:00');
-ok(p && p.scene === '旅行', 'parseStatus 无本轮直接粘性');
-ok(p && p.badgeScene === '旅行' && p.badgeSource === 'sticky' && p.badgeFresh === null,
-  'v0.6 徽章：无本轮按缺失回落粘性');
-ok(parseStatus('随便一段没有场景的文本') === null, 'parseStatus 无场景返回 null');
-ok(parseStatus('') === null, 'parseStatus 空文本返回 null');
-
-// ---- buildSceneSnapshot ----
-// A：本轮新鲜 + 场景文件存在
-const stateA = [
-  '- 本轮场景：做饭',
-  '- 本轮依据：关键词「番茄炒蛋」',
-  `- 本轮时间：${fresh}`,
+ok(buildArchiveMove(ROOT, '做饭/状态.md', stateOk, 10) === null, 'archiveMove 未超上限返回 null');
+const stateOver = [
+  '## 骨架段（常驻）',
+  '目标：测试',
   '',
-  '当前场景：报税',
+  '## 最近操作对象',
+  '- 2026-12-02 10:00 第一条',
+  '- 2026-12-02 09:00 第二条',
+  '- 2026-12-02 08:00 第三条',
 ].join('\n');
-writeFileSync(join(ROOT, '状态.md'), stateA, 'utf8');
-writeFileSync(join(ROOT, 'scenes', '做饭.md'), '## 回答方式\n给克数和火候。', 'utf8');
-let snap = buildSceneSnapshot(ROOT);
-ok(snap.includes('当前场景：做饭'), '快照含场景名');
-ok(snap.includes('给克数和火候'), '快照含场景文件内容');
-ok(snap.includes('scenes/做饭.md'), '快照注明场景文件路径');
-ok(snap.includes('⚠ 场景判定提示'), '快照含每轮判定提示（v0.4）');
-ok(snap.includes('不是本轮判定'), '判定提示点破「注入标签 ≠ 判定结论」');
-ok(!snap.includes('候选场景清单'), '无 _候选.md 时不注入候选段');
-ok(!snap.includes(fresh), '快照不含本轮时间（稳定性）');
-ok(!snap.includes('番茄炒蛋'), '快照不含本轮依据（稳定性）');
-const snap2 = buildSceneSnapshot(ROOT);
-ok(snap2 === snap, '快照幂等（同输入同输出）');
+const moved = buildArchiveMove(ROOT, '做饭/状态.md', stateOver, 2);
+ok(moved !== null && moved.toMoveText.includes('第三条') && !moved.newStateText.includes('第三条'),
+  'archiveMove 挪走最旧一条');
+ok(moved.newStateText.includes('骨架段') && moved.newStateText.includes('第一条') && moved.newStateText.includes('第二条'),
+  'archiveMove 保骨架与其余条目原样');
+ok(moved.archiveRel.startsWith('做饭/归档-') && moved.archiveRel.endsWith('.md'), 'archiveMove 归档路径=同目录归档-日期');
 
-// B：本轮过期 → 粘性场景（报税），文件不存在 → 只注入场景名
-const stateB = [
-  '- 本轮场景：做饭',
-  '- 本轮依据：关键词「番茄炒蛋」',
-  `- 本轮时间：${stale}`,
-  '',
-  '当前场景：报税',
-].join('\n');
-writeFileSync(join(ROOT, '状态.md'), stateB, 'utf8');
-snap = buildSceneSnapshot(ROOT);
-ok(snap.includes('当前场景：报税'), '过期回落：快照用粘性场景');
-ok(snap.includes('只注入场景名'), '场景文件缺失：明说只注入场景名');
+// ---- v0.9：压缩工单 ----
+ok(compressTicketPath(ROOT).replace(/\\/g, '/').endsWith('scenes/_待压缩.md'), 'compressTicketPath 位置正确');
+const note = buildCompressNote('- 做饭/状态.md 超限 3000 字符');
+ok(note.includes('压缩工单') && note.includes('只挪不消失') && note.includes('清空'), 'buildCompressNote 强指令');
 
-// C：无 状态.md
-rmSync(join(ROOT, '状态.md'), { force: true });
-ok(buildSceneSnapshot(ROOT) === '', '无 状态.md 不注入');
-
-// D：危险场景名拒绝
-writeFileSync(join(ROOT, '状态.md'), '当前场景：../etc\n', 'utf8');
-ok(buildSceneSnapshot(ROOT) === '', '危险场景名被拒绝');
-
-// E：超长场景文件截断
-const long = 'x'.repeat(9000);
-writeFileSync(join(ROOT, '状态.md'), '当前场景：做饭\n', 'utf8');
-writeFileSync(join(ROOT, 'scenes', '做饭.md'), long, 'utf8');
-const t = new Date(Date.now() + 2000);
-utimesSync(join(ROOT, 'scenes', '做饭.md'), t, t);
-snap = buildSceneSnapshot(ROOT);
-ok(snap.includes('已截断') && snap.length < 9000, '超长场景文件被截断并注明');
-
-// F：无文件场景（如临时场景）
-writeFileSync(join(ROOT, '状态.md'), '当前场景：临时甲\n', 'utf8');
-snap = buildSceneSnapshot(ROOT);
-ok(snap.includes('当前场景：临时甲') && snap.includes('只注入场景名'), '无文件场景只注入场景名');
-
-// G：状态文件注入（场景头部声明「> 状态文件：」）
-writeFileSync(join(ROOT, '状态.md'), '当前场景：做饭\n', 'utf8');
-writeFileSync(join(ROOT, 'scenes', '做饭.md'),
-  '> 状态文件：做饭/状态.md\n\n## 回答方式\n给克数和火候。', 'utf8');
+// ---- v0.9：主快照（未判定 / 锁定 / 缺失） ----
+writeFileSync(join(ROOT, 'scenes', '做饭.md'), '> 状态文件：做饭/状态.md\n\n## 触发\n- **关键词**：番茄炒蛋、火候\n\n## 回答方式\n给克数和火候。', 'utf8');
+writeFileSync(join(ROOT, 'scenes', '_通用.md'), '## 触发\n- 兜底场景\n\n## 回答方式\n按 AGENTS.md 直接答。', 'utf8');
 mkdirSync(join(ROOT, '做饭'), { recursive: true });
-writeFileSync(join(ROOT, '做饭', '状态.md'), '## 交接\n- 待办：试新烤箱。', 'utf8');
-snap = buildSceneSnapshot(ROOT);
-ok(snap.includes('做饭/状态.md'), '声明状态文件的场景注入状态文件段');
-ok(snap.includes('待办：试新烤箱'), '状态文件内容进快照');
-ok(!buildSceneSnapshot(ROOT, { includeStateFile: false }).includes('试新烤箱'),
-  'includeStateFile=false 不注入状态文件');
+writeFileSync(join(ROOT, '做饭', '状态.md'), stateOk, 'utf8');
 
-// H：状态文件路径穿越 / 占位符拒绝（断言看注入段标记，场景文件正文里照样有声明行）
-writeFileSync(join(ROOT, 'scenes', '做饭.md'),
-  '> 状态文件：../../outside/状态.md\n\n## 回答方式\n给克数和火候。', 'utf8');
-ok(!buildSceneSnapshot(ROOT).includes('状态文件 ../../outside'), '状态文件路径穿越被拒绝（无注入段）');
-writeFileSync(join(ROOT, 'scenes', '做饭.md'),
-  '> 状态文件：<项目文件夹>/状态.md（模板占位符）\n\n## 回答方式\n给克数和火候。', 'utf8');
-ok(!buildSceneSnapshot(ROOT).includes('状态文件 <项目文件夹>'), '状态文件占位符声明被忽略（无注入段）');
+const cfgDef = { maxSceneBytes: 8192, maxStateBytes: 16384, includeStateFile: true, sceneBudgetBytes: 4096, stateBudgetBytes: 10240 };
 
-// I：候选清单注入（变化罕见，但登记/建场景后快照会跟着变）
-writeFileSync(join(ROOT, 'scenes', '_候选.md'),
-  '| 主题 | 状态 |\n|---|---|\n| DSH 对话轨迹 | 跟踪中 |', 'utf8');
-snap = buildSceneSnapshot(ROOT);
-ok(snap.includes('候选场景清单') && snap.includes('DSH 对话轨迹'), '候选清单注入快照');
-ok(buildSceneSnapshot(ROOT) === snap, '候选清单不变时快照保持幂等');
+let snap = buildLockSnapshot(ROOT, null, cfgDef, '会话/s1.md');
+ok(snap.includes('尚未判定') && snap.includes('场景索引') && snap.includes('候选'), '未判定快照：提示+索引+候选');
+ok(!snap.includes('给克数和火候') && !snap.includes('做饭/状态.md'), '未判定快照不注入任何场景/状态文件');
 
-// J：场景索引（v0.5 模型分类输入）
-writeFileSync(join(ROOT, '状态.md'), '当前场景：做饭\n', 'utf8');
-writeFileSync(join(ROOT, 'scenes', '做饭.md'),
-  '> 级别：常用\n\n## 触发\n- **关键词**：番茄炒蛋、火候\n\n## 回答方式\n给克数和火候。', 'utf8');
-writeFileSync(join(ROOT, 'scenes', '报税.md'),
-  '> 级别：冷门\n\n## 触发\n- **关键词**：报税、个税\n\n## 回答方式\n按年度申报口径。', 'utf8');
-writeFileSync(join(ROOT, 'scenes', '休眠甲.md'),
-  '> 级别：休眠\n\n## 触发\n- **关键词**：旧系统\n\n## 回答方式\n仅路径可触发。', 'utf8');
-writeFileSync(join(ROOT, 'scenes', '_模板.md'), '## 触发\n模板\n', 'utf8');
-writeFileSync(join(ROOT, 'scenes', 'README.md'),
-  '四段缺一不可：\n\n| `## 触发` | 路径特征、关键词、任务形态 |\n\n## 场景级别\n说明。', 'utf8');
-snap = buildSceneSnapshot(ROOT);
-ok(snap.includes('场景索引'), 'v0.5 快照含场景索引段');
-ok(snap.includes('[常用] 做饭') && snap.includes('番茄炒蛋'), '索引含常用场景触发段');
-ok(snap.includes('[冷门] 报税') && snap.includes('个税'), '索引含冷门场景触发段');
-ok(!snap.includes('休眠甲'), '休眠场景不进索引');
-ok(!snap.includes('模板\n'), '下划线文件不进索引');
-ok(!snap.includes('README'), 'scenes/README.md 不进索引');
-ok(snap.indexOf('[常用] 做饭') < snap.indexOf('[冷门] 报税'), '索引按级别排序（常用在前）');
+snap = buildLockSnapshot(ROOT, '做饭', cfgDef, '会话/s1.md');
+ok(snap.includes('本会话锁定场景：做饭') && snap.includes('给克数和火候'), '锁定快照：锁状态+场景文件');
+ok(snap.includes('做饭/状态.md') && snap.includes('状态文件 ') && snap.includes('/10240'), '锁定快照：状态文件+用量表');
+ok(snap.includes('番茄炒蛋') && snap.includes('候选'), '锁定快照：索引+候选');
+ok(buildLockSnapshot(ROOT, '做饭', cfgDef, '会话/s1.md') === snap, '锁定快照幂等（同输入同输出）');
+
+snap = buildLockSnapshot(ROOT, '不存在的场景', cfgDef, '会话/s1.md');
+ok(snap.includes('场景文件缺失'), '锁定但场景文件缺失：明说缺失');
+
+// ---- v0.10：单向上锁（_通用 快照） ----
+snap = buildLockSnapshot(ROOT, '_通用', cfgDef, '会话/s1.md');
+ok(snap.includes('暂锁') && snap.includes('升级判定'), '_通用 锁定快照：升级判定提示');
+ok(snap.includes('按 AGENTS.md 直接答'), '_通用 锁定快照：注入 _通用.md 内容');
+
+// ---- v0.8 保留：变更通知 / 命中行 / snapshotOnce ----
+ok(messageText({ content: '你好' }) === '你好', 'messageText：字符串 content');
+ok(messageText({ content: [{ type: 'text', text: '甲' }, { type: 'text', text: '乙' }] }) === '甲乙',
+  'messageText：块数组 content（user/message 的 data 形状）');
+ok(messageText({ content: [{ type: 'reasoning', text: '思考中' }, { type: 'text', text: '正式回答' }] }) === '正式回答',
+  'messageText：跳过 reasoning 思考块');
+ok(messageText({ content: [{ type: 'image' }, { type: 'text', text: '带图' }] }) === '带图',
+  'messageText：跳过无文本块');
+ok(messageText(undefined) === '', 'messageText：空返回空');
+const names = listSceneFiles(ROOT);
+ok(Array.isArray(names) && names.includes('做饭.md'), 'listSceneFiles 列场景文件');
+const d1 = diffSceneFiles(['a.md'], ['b.md']);
+ok(d1.added[0] === 'b.md' && d1.removed[0] === 'a.md', 'diffSceneFiles 增删归位');
+ok(buildChangesText(diffSceneFiles(['a.md'], ['a.md'])) === '', 'buildChangesText 无变更空');
+ok(buildChangesText(d1).includes('新增场景：scenes/b.md'), 'buildChangesText 通知文案');
+const hl = JSON.parse(buildHitLine('做饭', Date.parse('2026-12-02T02:00:00Z')));
+ok(hl.scene === '做饭' && hl.t === '2026-12-02 10:00:00', 'buildHitLine v0.9：场景=会话锁+北京时间');
+ok(typeof hitsPath() === 'string' && hitsPath().includes('scene-hits.jsonl'), 'hitsPath 正确');
+ok(formatBeijing(Date.parse('2026-12-02T02:00:00Z')) === '2026-12-02 10:00:00', 'formatBeijing 北京时间');
+
+{
+  const gate = { key: '', text: '' };
+  let calls = 0;
+  const compute = () => { calls++; return '快照v1'; };
+  ok(snapshotOnce(gate, 'k1', compute) === '快照v1' && calls === 1, 'snapshotOnce 首次现算');
+  ok(snapshotOnce(gate, 'k1', compute) === '快照v1' && calls === 1, 'snapshotOnce 同指纹走缓存');
+  ok(snapshotOnce(gate, 'k2', compute) === '快照v1' && calls === 2, 'snapshotOnce 指纹变化重算');
+}
 
 rmSync(ROOT, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);

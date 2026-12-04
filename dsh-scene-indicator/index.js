@@ -1,49 +1,38 @@
 /**
  * dsh-scene-indicator 宿主半侧：
- *  - 监听 session/event 记录最近活跃会话
- *  - 经 workingDirectory.get(session) 找到会话工作区，读 状态.md
- *  - 在 GUI 的 webServer 上挂 /dsh-scene-indicator/api/state，
- *    并通过 webserver/index-inject 把 API 地址注入页面全局（徽章用）
- *  - v0.2 新增「真正拦截注入」：在每个 agent 的作用域注册动态运行时上下文
- *    （systemPrompt.context），宿主在每次步骤准入前重新求值，把 状态.md
- *    指向的场景文件内容作为 runtime-context 快照注入会话。
- *  - v0.4 新增「每轮判定强化」：快照改为四段——判定提示（静态，点破「注入
- *    标签 ≠ 判定结论」）→ 场景约定文件 → 场景状态文件（场景头部声明了
- *    「状态文件」才注入）→ 候选清单。候选清单变化罕见；状态文件按协议每轮
- *    更新，所以带状态文件的场景每轮会追加一条替换快照——这是「AI 每轮都
- *    带着最新进度」的刻意代价，可在设置页关掉（injectStateFile=false）。
- *  - v0.4.1 修复设置页 404：设置页与 API 是平级路径，此前只给 API 注册了
- *    webServer 路由前缀（点徽章打开设置页必 404）；现在两个前缀都注册，
- *    路径分发抽成 classifyPath 并有回归测试。
- *  - v0.5 判定第 2 档从「关键词两轮」升级为「模型分类」：快照新增第五段
- *    「场景索引」——全部常用/冷门场景的触发段（按级别排序，休眠与下划线
- *    文件不进索引），AI 对照索引做语义分类，不再逐文件关键词匹配。
- *    分类由主 agent 的判定步承担（本身就是一次模型推理），不做独立调用。
- *  - v0.6 徽章数据源不再按时间回落：徽章永远显示「本轮」（超过 24 小时标
- *    「N 天前」），只有本轮缺失才显示粘性（标「粘性」）；注入侧保持 24 小时
- *    回落（新会话隔天注入主线场景比注入昨天的插曲更合理）。parseStatus
- *    拆出徽章专用字段（badgeScene/badgeSource/badgeFresh/badgeUpdatedAt）。
+ *  - 监听 session/event 记录最近活跃会话，并做每轮问答留痕（jsonl）与轮数统计
+ *  - 经 workingDirectory.get(session) 找到会话工作区，读「会话/<sessionId>.md」锁
+ *  - 在 GUI 的 webServer 上挂 /dsh-scene-indicator/api/state 与设置页，
+ *    并通过 webserver/index-inject 把地址注入页面全局
+ *  - v0.2~v0.7 历史（拦截注入/判定提示/场景索引/徽章回落/仅首条注入）见归档记录
+ *  - v0.8 场景目录变更通知（scene:changes）+ 命中日志（scene-hits.jsonl）
+ *  - v0.9 一会话一场景（2026-12-02 用户拍板定稿）：
+ *    · 场景锁 = 工作区「会话/<sessionId>.md」三行（模型首条判定后写，每轮重写刷 mtime；
+ *      插件启动/agent 创建时清 15 天未动的锁文件）
+ *    · 主快照 scene:current：无锁 → 判定提示+场景索引+候选清单（不注入任何场景文件）；
+ *      有锁 → 锁状态+索引+场景文件+状态文件+候选清单+用量表；锁出现后重算一次并锁定
+ *    · 辅助段：scene:changes（目录变更通知）/ scene:nudge（20/30 轮提示）/
+ *      scene:drift（词表保守偏离拦截）/ scene:compress（_待压缩.md 工单强指令）
+ *    · 问答留痕 ~/.dsh/scene-qa.jsonl：每轮 turn/end 写一行（1MB 轮转），不依赖模型
+ *    · 流水自动归档：锁场景状态文件「最近操作对象」超 10 条时，插件首条注入时
+ *      把最旧条目挪进同目录归档文件（append-only）
  *
  * webServer 冷启动时可能晚于本插件就绪（激活顺序不保证），
- * 所以像 dsh-video-storyboard 的 settings 页那样用 ctx.inject(['webServer'])
- * 动态注入：服务一到就把路由挂上，而不是 apply 时一次硬探测就放弃。
- * （2026-11-17 实报：重启后徽章消失，API 404，插件行却 active——就是时序问题。）
+ * 所以用 ctx.inject(['webServer']) 动态注入：服务一到就把路由挂上。
  *
- * 注入侧的机制依据（对着安装里的源码核对的，2026-11-17）：
- *  - agent/created 是 serial 事件，监听器抛错会失败整个会话创建 → 监听器内部
- *    必须吞掉一切异常；
+ * 注入侧机制依据（对着安装源码核对的，2026-11-17）：
+ *  - agent/created 是 serial 事件，监听器抛错会失败整个会话创建 → 必须吞掉异常；
  *  - agent.ctx.systemPrompt.context() 是作用域注册，随 agent 销毁自动解绑；
- *    text 支持同步函数，loop 在 assemble 与每次准入刷新（refreshContext）时
- *    重新求值，空字符串不注入；
- *  - loop 的 RuntimeContextProjection 用深比较抑制：快照文本不变就不追加消息
- *    （零 token），变了才追加一条「替换此前快照」的 user 消息。所以快照文本里
- *    绝不能带「本轮时间/依据」这类每轮必变的值，否则每轮都会追加一条。
+ *    text 支持同步函数，每次 assemble 与准入刷新重新求值，空字符串不注入；
+ *  - loop 的 RuntimeContextProjection 深比较抑制：文本不变零追加，变了才追加一条。
  */
 import { readFile } from 'node:fs/promises';
-import { readdirSync, readFileSync } from 'node:fs';
+import {
+  appendFileSync, existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { readSceneConfig, writeSceneConfig } from './settings.js';
+import { dshHome, readSceneConfig, writeSceneConfig } from './settings.js';
 import { settingsPageHtml } from './settings-page.js';
 
 export const name = 'dsh-scene-indicator';
@@ -56,34 +45,41 @@ const SETTINGS_API = SETTINGS_PREFIX + '/api';
 const SETTINGS_MAX_BODY = 16 * 1024;
 /** 设置页 token：每次启动随机，页与 API 同进程校验；本页无密钥字段。 */
 const SETTINGS_TOKEN = randomBytes(16).toString('hex');
-const STATUS_FILE = '状态.md';
 const SCENES_DIR = 'scenes';
 const SCENE_CONTEXT_NAME = 'scene:current';
 /** 紧跟工作区/沙箱/审批等运行时上下文之后（130），在进程级路径（200）之前。 */
 const SCENE_CONTEXT_ORDER = 130;
+const SCENE_CHANGES_NAME = 'scene:changes';
+const SCENE_CHANGES_ORDER = 131;
+const SCENE_NUDGE_NAME = 'scene:nudge';
+const SCENE_NUDGE_ORDER = 132;
+const SCENE_DRIFT_NAME = 'scene:drift';
+const SCENE_DRIFT_ORDER = 133;
+const SCENE_COMPRESS_NAME = 'scene:compress';
+const SCENE_COMPRESS_ORDER = 134;
+/** 会话锁文件目录与命名（一会话一场景，2026-12-02 定）。 */
+const SESSION_DIR = '会话';
+/** 锁文件 mtime 超过 15 天未动 → 清理（Windows atime 不可靠，用户拍板用 mtime）。 */
+const SESSION_MAX_AGE_MS = 15 * 24 * 3600 * 1000;
 /** 注入字节上限默认值（设置页可改，见 settings.js）。 */
 const DEFAULT_MAX_SCENE_BYTES = 8192;
-/** 场景状态文件注入的默认字节上限（设置页可改）。 */
-const DEFAULT_MAX_STATE_BYTES = 8192;
-/** 候选清单注入字节上限（固定；清单不设行数上限、靠 7 天清理，超字节上限才截断）。 */
+const DEFAULT_MAX_STATE_BYTES = 16384;
+/** 命中日志：DSH_HOME 下每行一条 JSON（v0.9 起场景值=会话锁）。 */
+const HIT_LOG_FILE = 'scene-hits.jsonl';
+/** 问答留痕（插件强制落盘）：DSH_HOME 下每行一条 JSON，1MB 轮转。 */
+const QA_LOG_FILE = 'scene-qa.jsonl';
+const QA_ROTATE_BYTES = 1024 * 1024;
+/** 候选清单注入字节上限。 */
 const CANDIDATE_MAX_BYTES = 4096;
 const CANDIDATE_FILE = '_候选.md';
-/** 场景索引（模型分类输入）注入字节上限；索引只在 scenes/ 目录变化时变。 */
+/** 压缩工单文件名（体检.py 写、插件注入、模型执行压缩后清空）。 */
+const COMPRESS_TICKET = '_待压缩.md';
+/** 场景索引注入字节上限。 */
 const INDEX_MAX_BYTES = 4096;
-/** 「本轮」超过 24 小时失效，回落到粘性场景（防 AI 忘了更新本轮时快照永远陈旧）。 */
-const TURN_FRESH_MS = 24 * 3600 * 1000;
-
-/**
- * 每轮判定提示：静态文本，不带时间、不带场景名——否则快照每轮变化。
- * 它存在的理由是实测病根：模型把注入的「当前场景：X」当成已完成的判定，
- * 于是沿用旧标签不再重判。这里必须点破：标签只是上轮落盘结果。
- */
-const JUDGE_NOTE = [
-  '⚠ 场景判定提示（每轮生效）：',
-  '- 下面的「当前场景」只是上轮判定落盘的结果，不是本轮判定。每条用户消息都要按工作区 AGENTS.md 协议重新判定场景：路径 > 模型分类（对照下方场景索引做语义分类） > 粘性 > 兜底，命中即停；分类拿不准就走 _通用，不要硬选。',
-  '- 判定完把结果写进根 状态.md 的「本轮」三行；回答完按协议把一句话结论写进场景状态文件（新会话第一条还要先读状态文件）。',
-  '- 回复前自检：本轮主题要不要在 scenes/_候选.md 落一条；命中清单 = 同一主题第 2 次出现，直接建场景。',
-].join('\n');
+/** 轮数硬提示阈值（写死 30；温和阈值 = 设置 maxTurnsPerSession，默认 20，0=关）。 */
+const HARD_NUDGE_TURNS = 30;
+/** 状态文件「最近操作对象」流水上限（超出由插件自动挪归档）。 */
+const JOURNAL_MAX_ENTRIES = 10;
 
 function serviceOf(ctx, name) {
   if (!ctx) return null;
@@ -100,78 +96,13 @@ function serviceOf(ctx, name) {
   }
 }
 
-export function parseStatus(text) {
-  if (!text) return null;
-  const pick = (re) => {
-    const m = text.match(re);
-    return m ? m[1].trim() : '';
-  };
-  // 「本轮」三行允许列表格式（`- 本轮场景：xxx`）或裸行格式（`本轮场景：xxx`）。
-  // 只容忍行首一个列表标记，且空白只吃空格/Tab——不能吃换行，
-  // 否则 `\s*` 会跨行贪婪匹配到别的段里的同名行。
-  const LIST = '(?:[-*][ \\t]*)?';
-  const stickyScene = pick(new RegExp('^' + LIST + '当前场景[:：]\\s*(.+)$', 'm'));
-  const turnScene = pick(new RegExp('^' + LIST + '本轮场景[:：]\\s*(.+)$', 'm'));
-  // 「本轮」超过 24 小时失效：注入回落粘性（防 AI 忘了更新本轮时快照永远陈旧）。
-  let turnFresh = false;
-  let turnTime = '';
-  if (turnScene) {
-    turnTime = pick(new RegExp('^' + LIST + '本轮时间[:：]\\s*(.+)$', 'm'));
-    const t = Date.parse(turnTime.replace(' ', 'T'));
-    turnFresh = Number.isFinite(t) && Date.now() - t < TURN_FRESH_MS;
-  }
-  // 注入场景（v0.5 口径不变）：本轮新鲜优先，否则回落粘性。
-  const scene = (turnScene && turnFresh) ? turnScene : (stickyScene || '');
-  // 徽章场景（v0.6）：有本轮就显示本轮（带新鲜度标记），不按时间回落；
-  // 只有本轮缺失才显示粘性（按缺失回落），供纯粘性工作区使用。
-  const badgeScene = turnScene || stickyScene || '';
-  const badgeSource = turnScene ? 'turn' : (stickyScene ? 'sticky' : '');
-  if (!scene && !badgeScene) return null;
-  const out = {
-    scene,
-    basis: '',
-    updatedAt: '',
-    sticky: stickyScene || '',
-    badgeScene,
-    badgeSource,
-    badgeFresh: turnScene ? turnFresh : null,
-    badgeUpdatedAt: turnScene ? turnTime : '',
-  };
-  if (turnScene && turnFresh) {
-    out.basis = pick(new RegExp('^' + LIST + '本轮依据[:：]\\s*(.+)$', 'm'));
-    out.updatedAt = turnTime;
-  } else if (stickyScene) {
-    out.basis = pick(new RegExp('^' + LIST + '依据[:：]\\s*(.+)$', 'm'));
-    out.updatedAt = pick(new RegExp('^' + LIST + '更新时间[:：]\\s*(.+)$', 'm'));
-  }
-  return out;
-}
-
-/**
- * 同步读文件，每次现读、不缓存：快照提供者在每次步骤准入时被调用，文件都是
- * 几 KB 的小文件，现读的成本可忽略；而 mtime+size 缓存有一个真实存在的坑——
- * 同毫秒（同 tick）内连续重写同尺寸文件会命中旧内容，AI 用工具快速连续编辑
- * 状态.md 时就会注入过期场景。宁可每次读，也不要陈旧读。
- * 读失败返回 null（文件可能稍后被创建/修复）。
- */
+/** 同步读文件，每次现读、不缓存；读失败返回 null。 */
 function readNow(path) {
   try {
     return readFileSync(path, 'utf8');
   } catch {
     return null;
   }
-}
-
-/**
- * 路径 → 处理分支（web 处理函数与回归测试共用）。
- * v0.4.1 修复：设置页与 API 是平级路径，v0.3.0~0.4.0 只给 API 注册了路由
- * 前缀，设置页永远 404；现在两个前缀都注册，本函数保证每个分支都被覆盖。
- */
-export function classifyPath(pathname) {
-  if (pathname === SETTINGS_PREFIX) return 'page';
-  if (pathname.startsWith(SETTINGS_API + '/')) return 'settings-api';
-  if (pathname.startsWith(API_PREFIX + '/')) return 'badge-api';
-  return null;
 }
 
 /** 场景名要拼进文件路径：拒绝路径分隔符和 Windows 非法字符，防目录穿越。 */
@@ -182,12 +113,15 @@ function safeSceneName(scene) {
   return s;
 }
 
-/**
- * 场景索引：所有可判定场景（常用/冷门）的「触发」段 + 级别，供判定第 2 档
- * 模型语义分类使用。「休眠」级只认路径与粘性，不进索引；下划线开头的机制
- * 文件（_通用/_模板/_候选/_归档）与 README.md（scenes/ 的说明文档）不进
- * 索引。索引只在 scenes/ 变化时变，快照深比较下场景不变时零额外 token。
- */
+export function classifyPath(pathname) {
+  if (pathname === SETTINGS_PREFIX) return 'page';
+  if (pathname.startsWith(SETTINGS_API + '/')) return 'settings-api';
+  if (pathname.startsWith(API_PREFIX + '/')) return 'badge-api';
+  return null;
+}
+
+// ---------- 场景索引（v0.5，判定第 2 档输入） ----------
+
 function buildSceneIndex(dir) {
   let entries = null;
   try {
@@ -203,7 +137,6 @@ function buildSceneIndex(dir) {
     const levelM = text.match(/^\s*>\s*级别[:：]\s*(\S+)\s*$/m);
     const level = levelM ? levelM[1] : '常用';
     if (level === '休眠') continue;
-    // 触发标题必须独占行首（^），防止匹配到正文/表格里被反引号引用的 `## 触发` 字样
     const m = text.match(/^##\s*触发\s*([\s\S]*?)(?=\n^##\s|\s*\Z)/m);
     const trigger = m
       ? m[1].split('\n')
@@ -223,64 +156,7 @@ function buildSceneIndex(dir) {
   return text;
 }
 
-/**
- * 生成当前场景快照文本。返回 '' 表示工作区没有机制文件（不注入，零成本）。
- *
- * v0.5 起快照五段：判定提示（静态）→ 场景索引（模型分类输入）→ 场景约定
- * 文件 → 场景状态文件（场景头部声明「状态文件」才注入，可配置关掉）→ 候选
- * 清单。状态文件按协议每轮更新，因此带状态文件的场景快照每轮变化、每轮追加
- * 一条替换消息——这是「AI 每轮都带着最新进度、新会话自带前因后果」的刻意
- * 代价，设置页可关。
- *
- * 稳定性要求（其余部分）：判定提示与场景文件内容都是静态文本；候选清单只在
- * 登记 / 建场景时变；绝不包含本轮时间 / 依据——否则 AI 每轮更新 状态.md 都
- * 会让快照变化，日志和 token 都膨胀。
- */
-export function buildSceneSnapshot(dir, opts = {}) {
-  if (!dir) return '';
-  const maxSceneBytes = Number.isFinite(opts.maxSceneBytes) ? opts.maxSceneBytes : DEFAULT_MAX_SCENE_BYTES;
-  const maxStateBytes = Number.isFinite(opts.maxStateBytes) ? opts.maxStateBytes : DEFAULT_MAX_STATE_BYTES;
-  const includeState = opts.includeStateFile !== false;
-  const status = readNow(join(dir, STATUS_FILE));
-  const parsed = status ? parseStatus(status) : null;
-  if (!parsed || !parsed.scene) return '';
-  const sceneName = safeSceneName(parsed.scene);
-  if (!sceneName) return '';
-  const relFile = SCENES_DIR + '/' + sceneName + '.md';
-  const content = readNow(join(dir, relFile));
-  const parts = [JUDGE_NOTE];
-  // 场景索引：判定第 2 档（模型分类）的输入——全部常用/冷门场景的触发段。
-  const index = buildSceneIndex(dir);
-  if (index) {
-    parts.push(`场景索引（判定第 2 档模型分类的输入：全部可判定场景的触发段，按级别排序；休眠与下划线文件不进索引）：\n\n${index}`);
-  }
-  if (content == null) {
-    // 场景没有约定文件（如被删掉文件的临时场景）：只注入场景名，仍能告诉模型当前在哪个场景
-    parts.push(`当前场景：${sceneName}\n\n（工作区没有 ${relFile}，dsh-scene-indicator 只注入场景名。）`);
-  } else {
-    const body = capBody(content, maxSceneBytes, relFile);
-    parts.push(`当前场景：${sceneName}\n\n下面是工作区 ${relFile} 的场景约定，由 dsh-scene-indicator 自动注入并随 状态.md 更新：\n\n${body}`);
-    // 场景状态文件：进度 / 交接 / 最近操作对象。新会话「前因后果」的来源。
-    if (includeState) {
-      const stateFile = declaredStateFile(content);
-      if (stateFile) {
-        const stateText = readNow(join(dir, stateFile));
-        if (stateText != null) {
-          parts.push(`下面是该场景的状态文件 ${stateFile}（进度 / 交接 / 最近操作对象；协议要求每轮更新，完整内容以文件为准）：\n\n${capBody(stateText, maxStateBytes, stateFile)}`);
-        }
-      }
-    }
-  }
-  // 候选清单：判定「第 2 次出现」的唯一依据，注入后 AI 不必再自觉去读文件。
-  const candidate = readNow(join(dir, SCENES_DIR, CANDIDATE_FILE));
-  if (candidate != null) {
-    const relCandidate = SCENES_DIR + '/' + CANDIDATE_FILE;
-    parts.push(`候选场景清单 ${relCandidate}（判定「同一主题第 2 次出现」的唯一依据；命中 = 第 2 次，直接建场景）：\n\n${capBody(candidate, CANDIDATE_MAX_BYTES, relCandidate)}`);
-  }
-  return parts.join('\n\n');
-}
-
-/** 超长截断并注明完整文件位置。 */
+/** 超长截断并注明完整文件位置（最后保险；正常路径走压缩闭环，不依赖它）。 */
 function capBody(content, maxBytes, relFile) {
   return content.length > maxBytes
     ? content.slice(0, maxBytes) + '\n……（文件过长，已截断，完整内容见 ' + relFile + '）'
@@ -297,14 +173,392 @@ function declaredStateFile(sceneContent) {
   return p;
 }
 
+// ---------- v0.9：会话锁（一会话一场景） ----------
+
+export function sessionDirPath(dir) {
+  return join(dir, SESSION_DIR);
+}
+
+export function safeSessionFileName(id) {
+  const s = String(id ?? '').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 96);
+  return s || 'unknown';
+}
+
+export function sessionFilePath(dir, sessionId) {
+  return join(sessionDirPath(dir), safeSessionFileName(sessionId) + '.md');
+}
+
+/** 解析会话锁文件三行；无「场景」行返回 null。 */
+export function parseSessionFile(text) {
+  if (!text) return null;
+  const pick = (label) => {
+    const m = text.match(new RegExp('^\\s*[-*][ \\t]*' + label + '[:：]\\s*(.+)$', 'm'));
+    return m ? m[1].trim() : '';
+  };
+  const scene = pick('场景');
+  if (!scene) return null;
+  return { scene, basis: pick('依据'), time: pick('时间') };
+}
+
+/** 读会话锁 → 场景名或 null。 */
+export function readSessionLock(dir, sessionId) {
+  if (!dir || !sessionId) return null;
+  const p = parseSessionFile(readNow(sessionFilePath(dir, sessionId)));
+  return p ? p.scene : null;
+}
+
+/** 清理 mtime 超过 maxAgeMs 的锁文件；返回删除的文件名数组（目录不存在返回 []）。 */
+export function cleanStaleSessionFiles(dir, now = Date.now(), maxAgeMs = SESSION_MAX_AGE_MS) {
+  const removed = [];
+  let entries = null;
+  try {
+    entries = readdirSync(sessionDirPath(dir), { withFileTypes: true });
+  } catch {
+    return removed;
+  }
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith('.md')) continue;
+    const p = join(sessionDirPath(dir), e.name);
+    try {
+      if (now - statSync(p).mtimeMs > maxAgeMs) {
+        unlinkSync(p);
+        removed.push(e.name);
+      }
+    } catch { /* 单个文件失败不影响其他 */ }
+  }
+  return removed;
+}
+
+// ---------- v0.9：快照文案纯函数 ----------
+
+/** 判定提示（未判定 / 暂锁 _通用 / 锁定具体场景三版）；静态文本、不带时间。 */
+export function buildJudgeNote(lockedScene, sessionFileRel) {
+  const rel = sessionFileRel || ('会话/' + safeSessionFileName('?') + '.md');
+  let lockLine;
+  if (!lockedScene) {
+    lockLine = `- 本会话尚未判定。首条消息按三档判定（路径 > 模型分类（对照下方场景索引） > _通用），判定后立刻写会话文件 ${rel} 三行（\`- 场景：<名>\` / \`- 依据：<一句话>\` / \`- 时间：YYYY-MM-DD HH:mm\`）。`;
+  } else if (lockedScene === '_通用') {
+    lockLine = '- 本会话暂锁 `_通用`（未定态，单向上锁条款）。每轮做升级判定：三档信号任一命中——①路径（@ 文件/贴路径/明确要改某目录）②场景索引关键词命中 ③用户明说建场景/这是 XX 项目——立即重写会话文件三行为具体场景，下一条输出一次标签；拿不准继续 `_通用`，不硬凑。';
+  } else {
+    lockLine = `- 本会话已锁定场景：${lockedScene}（终态，单向上锁条款）。照常作答；绝不切换场景、绝不降级回 _通用、绝不为「顺手帮一下」读别的场景文件。`;
+  }
+  return [
+    '⚠ 场景判定提示（一会话一场景，每轮生效）：',
+    lockLine,
+    lockedScene === '_通用'
+      ? '- 会话内每轮做升级判定（见上）；升级到具体场景后即锁定，不再变更。'
+      : '- 会话内每轮只做归属检查：话题仍属锁定场景 → 照常；明显偏离 → 不切不读，回答末尾提示「这是 X 场景的事，请开新会话再问」。',
+    `- 答完后：锁定场景有状态文件的，写「最近操作对象」一行（一句话结论，新条目在最上）；重写会话文件同一内容（刷新修改时间，供插件 15 天清理判断）。`,
+    '- 自进化：只追加不删改既有行，失效只能划掉 ~~失效（日期+原因）~~；「触发/已确认·习得」自动落盘，「回答方式/边界」提案制（流水提建议、用户同意才改）。',
+    '- 文件预算：状态文件骨架 ≤10K 字符、场景文件 ≤4K 字符；压缩工单注入时按 scenes/README.md「压缩规则」压缩（只挪不消失），严禁截断删除。',
+    '- 问答留痕：插件已每轮自动写 ~/.dsh/scene-qa.jsonl（问题/回答摘要），模糊指代（「上次那个表」）对不上状态文件时查它尾部。',
+    '- 回复前自检：本轮主题要不要在 scenes/_候选.md 落一条；命中清单 = 同一主题第 2 次出现，直接建场景。',
+  ].join('\n');
+}
+
+/** 锁状态行（未判定 / 暂锁 _通用 / 锁定具体场景）。 */
+export function buildLockState(lockedScene, sessionFileRel) {
+  const rel = sessionFileRel || '会话/<sessionId>.md';
+  if (lockedScene === '_通用') return '本会话暂锁 `_通用`（未定态，命中三档信号可升级为具体场景；升级后即锁定）。';
+  if (lockedScene) return `本会话锁定场景：${lockedScene}（会话文件 ${rel}）。`;
+  return `本会话尚未判定：首条消息判定后请立刻写会话文件 ${rel}（三行：- 场景 / - 依据 / - 时间）。`;
+}
+
+/** 用量表一行：状态文件 X/Y 字符（P%）· 场景文件 A/B 字符（Q%）；stateLen 为 null 时省略状态部分。 */
+export function buildUsageMeter(sceneLen, stateLen, cfg = {}) {
+  const sb = Number(cfg.sceneBudgetBytes) || 4096;
+  const tb = Number(cfg.stateBudgetBytes) || 10240;
+  const pct = (n, b) => Math.round((n / b) * 100);
+  const scenePart = `场景文件 ${sceneLen}/${sb} 字符（${pct(sceneLen, sb)}%）`;
+  if (stateLen == null) return scenePart;
+  return `状态文件 ${stateLen}/${tb} 字符（${pct(stateLen, tb)}%）· ${scenePart}`;
+}
+
+/** 轮数提示：>=30 强措辞；>=soft（且 soft>0）温和；否则 ''。 */
+export function buildNudgeText(turns, soft = 20) {
+  if (turns >= HARD_NUDGE_TURNS) {
+    return '【会话轮数提示】本会话已达 30 轮。本轮回答必须提醒用户：开新会话（旧会话上下文过长，继续会导致场景文件内容被压缩）。';
+  }
+  if (soft > 0 && turns >= soft) {
+    return `【会话轮数提示】本会话已 ${turns} 轮（阈值 ${soft}）。若当前问题已告一段落，建议提醒用户开新会话，避免上下文压缩影响场景内容。`;
+  }
+  return '';
+}
+
+/** 从场景文件「触发」段的「关键词」行提取词项（顿号/逗号/分号/空白分隔，≥2 字去重）。 */
+export function extractSceneKeywords(sceneContent) {
+  if (!sceneContent) return [];
+  const m = sceneContent.match(/^##\s*触发\s*([\s\S]*?)(?=\n^##\s|\s*\Z)/m);
+  const sec = m ? m[1] : '';
+  const kwLine = sec.split('\n').find((l) => /关键词/.test(l));
+  if (!kwLine) return [];
+  const cleaned = kwLine.replace(/\*\*/g, '').replace(/^\s*[-*]\s*/, '').replace(/^关键词[:：]\s*/, '');
+  const parts = cleaned.split(/[、，,；;\/\s]+/).map((s) => s.trim()).filter((s) => s.length >= 2);
+  return [...new Set(parts)];
+}
+
+/** 场景名 → 关键词词项 的 Map；读不了返回空 Map。 */
+export function buildKeywordMap(dir) {
+  const map = new Map();
+  const names = listSceneFiles(dir);
+  if (!names) return map;
+  for (const n of names) {
+    const text = readNow(join(dir, SCENES_DIR, n));
+    if (text == null) continue;
+    const kws = extractSceneKeywords(text);
+    if (kws.length) map.set(n.replace(/\.md$/, ''), kws);
+  }
+  return map;
+}
+
+/** 偏离保守拦截：含其他场景词项且不含锁定场景词项 → 提示文本；否则 ''。
+ *  锁=_通用 时不报偏离（单向上锁条款）：报「疑似升级候选」供模型做升级判定。 */
+export function buildDriftText(userText, lockedScene, keywordMap) {
+  if (!userText || !lockedScene || !keywordMap || !keywordMap.size) return '';
+  const locked = keywordMap.get(lockedScene) ?? [];
+  if (locked.some((k) => userText.includes(k))) return '';
+  const hits = [];
+  for (const [name, kws] of keywordMap) {
+    if (name === lockedScene) continue;
+    if (kws.some((k) => userText.includes(k))) hits.push(name);
+    if (hits.length >= 2) break;
+  }
+  if (!hits.length) return '';
+  if (lockedScene === '_通用') {
+    return `【疑似升级候选】用户消息疑似属于场景：${hits.join('、')}。当前锁=_通用（未定态）：若三档信号命中（路径/关键词/用户明说建场景），按单向上锁条款重写会话文件升级并输出一次标签；拿不准继续 _通用，不硬凑。`;
+  }
+  return `【疑似偏离】用户消息疑似属于场景：${hits.join('、')}。若确属偏离：不要切换场景、不要读其他场景文件，提醒用户开新会话再问。`;
+}
+
+/** 一行问答留痕 JSON（北京时间；q≤80 字、a≤160 字，截断带省略号标记）。 */
+export function buildQaLine(t, scene, turn, q, a, reason) {
+  const cut = (s, n) => {
+    const x = String(s ?? '').replace(/\s+/g, ' ').trim();
+    return x.length > n ? x.slice(0, n) + '…' : x;
+  };
+  const r = reason !== null && reason !== undefined && typeof reason === 'object'
+    ? JSON.stringify(reason)
+    : String(reason ?? '');
+  return JSON.stringify({
+    t: formatBeijing(t),
+    scene: scene ?? '',
+    turn: turn ?? 0,
+    q: cut(q, 80),
+    a: cut(a, 160),
+    reason: r.slice(0, 40),
+  });
+}
+
+/** 留痕文件路径。 */
+export function qaLogPath(env = process.env) {
+  return join(dshHome(env), QA_LOG_FILE);
+}
+
+/** 超限轮转：size > maxBytes 时 rename 成 `.1`（覆盖旧 .1）；返回是否轮转。 */
+export function rotateIfOversize(path, maxBytes = QA_ROTATE_BYTES) {
+  try {
+    if (statSync(path).size <= maxBytes) return false;
+    renameSync(path, path + '.1');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 压缩工单路径。 */
+export function compressTicketPath(dir) {
+  return join(dir, SCENES_DIR, COMPRESS_TICKET);
+}
+
+/** 工单非空时的强制压缩指令。 */
+export function buildCompressNote(ticketText) {
+  return [
+    '⚠ 压缩工单（scenes/_待压缩.md 非空，插件强制注入）：',
+    ticketText,
+    '请按 scenes/README.md「压缩规则」执行压缩——只挪不消失（被压内容一律挪进归档文件），完成后清空 _待压缩.md，并在场景状态文件流水留一行。',
+  ].join('\n\n');
+}
+
+/**
+ * 流水自动归档：解析状态文件「最近操作对象」段（`^- <时间> ` 开头的行块），
+ * > JOURNAL_MAX_ENTRIES 条时抠出最旧一条 → { toMoveText, newStateText, archiveRel }；无溢出返回 null。
+ * 只动该段内条目，骨架段原样保留。
+ */
+export function buildArchiveMove(dir, stateFileRel, stateText, maxEntries = JOURNAL_MAX_ENTRIES) {
+  if (!dir || !stateFileRel || !stateText) return null;
+  const m = stateText.match(/(?:^|\n)##\s*最近操作对象\s*\n/);
+  if (!m) return null;
+  const secStart = m.index + m[0].length;
+  let secEnd = stateText.indexOf('\n## ', secStart);
+  if (secEnd === -1) secEnd = stateText.length;
+  const sec = stateText.slice(secStart, secEnd);
+  const entryStarts = [];
+  const re = /^-\s+\S/mg;
+  let mm;
+  while ((mm = re.exec(sec)) !== null) entryStarts.push(mm.index);
+  if (entryStarts.length <= maxEntries) return null;
+  const oldestStart = entryStarts[entryStarts.length - 1];
+  let toMove = sec.slice(oldestStart).replace(/\s+$/, '');
+  // 去掉被挪条目上方的空行
+  let head = sec.slice(0, oldestStart).replace(/\s+$/, '');
+  const newStateText = stateText.slice(0, secStart) + head + stateText.slice(secEnd);
+  const dirRel = stateFileRel.includes('/') ? stateFileRel.slice(0, stateFileRel.lastIndexOf('/')) : '';
+  const archiveRel = (dirRel ? dirRel + '/' : '') + '归档-' + formatBeijing().slice(0, 10) + '.md';
+  return { toMoveText: toMove, newStateText, archiveRel };
+}
+
+/** 一行命中日志 JSON（v0.9：场景=会话锁；北京时间）。 */
+export function buildHitLine(scene, t = Date.now()) {
+  return JSON.stringify({ t: formatBeijing(t), scene: scene ?? '' });
+}
+
+// ---------- v0.8 保留：变更通知 ----------
+
+export function listSceneFiles(dir) {
+  if (!dir) return null;
+  try {
+    return readdirSync(join(dir, SCENES_DIR), { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.md') && !e.name.startsWith('_') && e.name !== 'README.md')
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return null;
+  }
+}
+
+export function diffSceneFiles(prev, next) {
+  const a = Array.isArray(prev) ? prev : [];
+  const b = Array.isArray(next) ? next : [];
+  return {
+    added: b.filter((n) => !a.includes(n)),
+    removed: a.filter((n) => !b.includes(n)),
+  };
+}
+
+export function buildChangesText(diff) {
+  const added = diff?.added ?? [];
+  const removed = diff?.removed ?? [];
+  if (!added.length && !removed.length) return '';
+  const parts = ['【scene-conventions】本会话期间场景目录有变化：'];
+  for (const n of added) parts.push(`- 新增场景：scenes/${n}（判定直接读该场景文件；场景索引下一会话注入更新）`);
+  for (const n of removed) parts.push(`- 删除场景：scenes/${n}（本会话不再判定到它）`);
+  return parts.join('\n');
+}
+
+export function hitsPath(env = process.env) {
+  return join(dshHome(env), HIT_LOG_FILE);
+}
+
+// ---------- v0.9：徽章按会话隔离（wire.view 投影） ----------
+
+/** 场景锁投影 key（客户端经 useProjection('sceneLock') 读取本会话值）。 */
+export const SCENE_LOCK_PROJECTION_KEY = 'sceneLock';
+
+/**
+ * 会话锁投影定义：折叠 tool/call 事件——模型写 会话/<id>.md 时（write/write_file，
+ * file_path 命中 会话/ 目录）从 arguments.content 解析「场景」行更新状态。
+ * 已按宿主源码核实：tool/call 事件 data = { turn, step, callId, name, arguments }。
+ * 锁文件是文件驱动而非事件驱动，投影只在模型当轮写锁时更新（历史锁在会话恢复时
+ * 仍由插件文件读取路径兜底注入；徽章对恢复会话可能显示「未判定」，属已知边界）。
+ * 单向上锁（v0.10）：投影同样覆盖「_通用 → 具体场景」的升级写锁——锁行变即推送，
+ * 徽章与注入随升级立即更新。
+ */
+export const sceneLockProjectionDefinition = {
+  key: SCENE_LOCK_PROJECTION_KEY,
+  stateVersion: 1,
+  apply(state, event) {
+    if (!event || event.type !== 'tool/call') return state;
+    const d = event.data ?? {};
+    const name = String(d.name ?? '');
+    const args = d.arguments ?? {};
+    if ((name === 'write' || name === 'write_file') && args && typeof args === 'object') {
+      const p = String(args.file_path ?? '');
+      if (/会话[/\\][^/\\]+\.md$/.test(p)) {
+        const parsed = parseSessionFile(String(args.content ?? ''));
+        if (parsed && parsed.scene && parsed.scene !== state?.scene) {
+          return { scene: parsed.scene, basis: parsed.basis, time: parsed.time };
+        }
+      }
+    }
+    return state;
+  },
+  wire: {
+    summary: false,
+    view: (state) => state ?? { scene: null },
+  },
+};
+
+export function formatBeijing(ms = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23', hour12: false,
+  }).formatToParts(new Date(ms));
+  const g = (k) => (parts.find((p) => p.type === k)?.value ?? '');
+  return `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}:${g('second')}`;
+}
+
+/**
+ * 「会话内只注入一次」门卫（v0.7）。key 变化重算；空文本不记忆（下次继续试）。
+ */
+export function snapshotOnce(gate, key, compute) {
+  if (gate.key === key) return gate.text;
+  const text = compute();
+  if (text) {
+    gate.key = key;
+    gate.text = text;
+  }
+  return text;
+}
+
+/**
+ * v0.9 主快照：读会话锁决定注入内容。返回 '' 表示工作区未就绪（不注入，零成本）。
+ */
+export function buildLockSnapshot(dir, lock, cfg = {}, sessionFileRel) {
+  if (!dir) return '';
+  if (!existsSync(join(dir, SCENES_DIR))) return ''; // 机制未安装（无 scenes/）→ 不注入
+  const locked = lock ? safeSceneName(lock) : '';
+  const rel = sessionFileRel || ('会话/' + safeSessionFileName('?') + '.md');
+  const parts = [buildJudgeNote(locked, rel), buildLockState(locked, rel)];
+  const index = buildSceneIndex(dir);
+  if (index) {
+    parts.push('场景索引（判定第 2 档模型分类的输入：全部可判定场景的触发段，按级别排序；休眠与下划线文件不进索引）：\n\n' + index);
+  }
+  if (locked) {
+    const sceneRel = SCENES_DIR + '/' + locked + '.md';
+    const content = readNow(join(dir, sceneRel));
+    if (content == null) {
+      parts.push(`本会话锁定场景 ${locked}，但工作区没有 ${sceneRel}（场景文件缺失；请按协议处理，或开新会话重新判定）。`);
+    } else {
+      const body = capBody(content, Number(cfg.maxSceneBytes) || DEFAULT_MAX_SCENE_BYTES, sceneRel);
+      parts.push(`下面是工作区 ${sceneRel} 的场景约定，由 dsh-scene-indicator 自动注入（本会话锁定场景：${locked}）：\n\n${body}`);
+      if (cfg.includeStateFile !== false) {
+        const stateFile = declaredStateFile(content);
+        if (stateFile) {
+          const stateText = readNow(join(dir, stateFile));
+          if (stateText != null) {
+            parts.push(`下面是该场景的状态文件 ${stateFile}（进度 / 交接 / 最近操作对象；协议要求每轮更新，完整内容以文件为准）：\n\n${capBody(stateText, Number(cfg.maxStateBytes) || DEFAULT_MAX_STATE_BYTES, stateFile)}`);
+            parts.push(buildUsageMeter(content.length, stateText.length, cfg));
+          }
+        }
+      }
+    }
+  }
+  const candidate = readNow(join(dir, SCENES_DIR, CANDIDATE_FILE));
+  if (candidate != null) {
+    const relCandidate = SCENES_DIR + '/' + CANDIDATE_FILE;
+    parts.push(`候选场景清单 ${relCandidate}（判定「同一主题第 2 次出现」的唯一依据；命中 = 第 2 次，直接建场景）：\n\n${capBody(candidate, CANDIDATE_MAX_BYTES, relCandidate)}`);
+  }
+  return parts.join('\n\n');
+}
+
 function json(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'content-length': Buffer.byteLength(body),
-    // 桌面渲染器从自定义协议源（dsh-app://app）加载页面，绝对 URL 请求是跨源的；
-    // 该接口只读、无密钥，放开 CORS 作为绝对地址兜底
     'access-control-allow-origin': '*',
   });
   res.end(body);
@@ -333,30 +587,87 @@ function readBody(req, max = SETTINGS_MAX_BODY) {
   });
 }
 
+/** 从 message 对象取纯文本（content 可能是数组块，也可能是字符串；跳过思考块与无文本块）。 */
+export function messageText(message) {
+  if (!message) return '';
+  const c = message.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c.map((b) => {
+      if (!b || b.type === 'reasoning') return '';
+      return typeof b.text === 'string' ? b.text : '';
+    }).join('');
+  }
+  return '';
+}
+
 export function apply(ctx) {
   const disposers = [];
   let lastSessionId = null;
-  let wired = false;      // 注入监听器是否挂上（设置页诊断用）
-  let settingsUrl = null; // webServer 到达后填设置页 URL（工具与徽章点击用）
+  let wired = false;
+  let settingsUrl = null;
 
-  // ---------- v0：徽章数据（最近活跃会话 + webServer API） ----------
+  // ---------- v0.9：会话事件（最近活跃 + 轮数 + 偏离原料 + 问答留痕） ----------
+  const qaStates = new Map();   // sessionId -> { q, a, turn, lastUser }
+  const nudgeTurns = new Map(); // sessionId -> 用户消息计数
 
-  // 最近活跃会话：跟会话日志走，不轮询（dsh-video-storyboard 验证过的模式）
   if (typeof ctx.on === 'function') {
     try {
-      const offSessionEvent = ctx.on('session/event', (session) => {
-        const id = session?.header?.id ?? session?.id;
-        if (id) lastSessionId = id;
+      const offSessionEvent = ctx.on('session/event', (session, event) => {
+        try {
+          const id = session?.header?.id ?? session?.id;
+          if (id) lastSessionId = id;
+          if (!event || typeof event.type !== 'string') return;
+          if (event.type === 'user/message' && event?.data?.source?.kind === 'user') {
+            if (!id) return;
+            const st = qaStates.get(id) ?? { q: '', a: '', turn: 0, lastUser: '' };
+            // user/message 的 data 本身就是消息（含 content）；assistant/message 才是 data.message
+            const text = messageText(event?.data?.message ?? event?.data) || '';
+            st.q = text;
+            st.a = '';
+            st.turn += 1;
+            st.lastUser = String(text).slice(0, 500);
+            qaStates.set(id, st);
+            nudgeTurns.set(id, (nudgeTurns.get(id) ?? 0) + 1);
+          } else if (event.type === 'assistant/message') {
+            if (!id) return;
+            const st = qaStates.get(id);
+            if (st) st.a += messageText(event?.data?.message);
+          } else if (event.type === 'turn/end') {
+            if (!id) return;
+            const st = qaStates.get(id);
+            if (!st) return;
+            if (st.q) {
+              try {
+                if (readSceneConfig().qaLogEnabled !== false) {
+                  const wd = serviceOf(ctx, 'workingDirectory');
+                  let lock = null;
+                  if (wd && typeof wd.get === 'function') {
+                    let dir = null;
+                    try { dir = wd.get(session); } catch { dir = null; }
+                    if (dir) lock = readSessionLock(dir, id);
+                  }
+                  const path = qaLogPath();
+                  rotateIfOversize(path);
+                  appendFileSync(path, buildQaLine(Date.now(), lock, st.turn, st.q, st.a, event?.data?.reason) + '\n', 'utf8');
+                }
+              } catch { /* 留痕失败不影响主流程 */ }
+            }
+            st.q = '';
+            st.a = '';
+          }
+        } catch { /* 事件处理失败静默 */ }
       });
       if (typeof offSessionEvent === 'function') disposers.push(offSessionEvent);
-    } catch { /* 没有 session/event 的宿主：徽章无数据，静默 */ }
+    } catch { /* 没有 session/event：留痕与徽章无数据，静默 */ }
   }
 
-  /**
-   * 冷启动兜底：会话恢复时不重放 session/event（dsh-session 文档明确），
-   * 所以重启后事件监听器可能一直拿不到会话 id。这里枚举活会话，
-   * 取第一个工作区里有 状态.md 的作为种子（同工作区共享同一份场景文件）。
-   */
+  /** 会话 id（恢复同一会话 id 不变，锁不丢）。 */
+  function sessionIdOf(agent) {
+    return agent?.session?.header?.id ?? agent?.session?.id ?? '';
+  }
+
+  /** 冷启动兜底：枚举活会话做种子 + 顺手清理过期锁文件。 */
   async function seedSessionId() {
     if (lastSessionId) return;
     const sessions = serviceOf(ctx, 'sessions');
@@ -373,27 +684,23 @@ export function apply(ctx) {
         let dir = null;
         try { dir = wd.get(s); } catch { continue; }
         if (!dir) continue;
-        try {
-          const text = await readFile(join(dir, STATUS_FILE), 'utf8');
-          if (parseStatus(text)) {
-            lastSessionId = s.header?.id ?? s.id;
-            return;
-          }
-        } catch { /* 该会话工作区没有 状态.md，试下一个 */ }
+        try { cleanStaleSessionFiles(dir); } catch { /* ignore */ }
+        const id = s.header?.id ?? s.id;
+        if (id && !lastSessionId) lastSessionId = id;
       }
     } catch { /* 枚举失败：静默，等 session/event */ }
   }
   void seedSessionId();
 
-  async function readScene() {
-    if (!lastSessionId) await seedSessionId();
-    if (!lastSessionId) return { available: false, reason: 'no-active-session' };
+  /** 读某会话的场景锁（徽章 API 与设置页诊断用）。 */
+  async function readLockOf(sessionId) {
+    if (!sessionId) return { available: false, reason: 'no-active-session' };
     const sc = serviceOf(ctx, 'sessionController');
     const wd = serviceOf(ctx, 'workingDirectory');
     let session = null;
     if (sc && typeof sc.resolveAgent === 'function') {
       try {
-        session = (await sc.resolveAgent(lastSessionId))?.agent?.session ?? null;
+        session = (await sc.resolveAgent(sessionId))?.agent?.session ?? null;
       } catch { session = null; }
     }
     if (!session) return { available: false, reason: 'session-unresolved' };
@@ -402,13 +709,14 @@ export function apply(ctx) {
       dir = wd && typeof wd.get === 'function' ? wd.get(session) : null;
     } catch { dir = null; }
     if (!dir) return { available: false, reason: 'no-working-directory' };
-    let text = null;
-    try {
-      text = await readFile(join(dir, STATUS_FILE), 'utf8');
-    } catch { /* 没有 状态.md */ }
-    const parsed = parseStatus(text);
-    if (!parsed) return { available: false, reason: 'no-scene', dir };
-    return { available: true, dir, ...parsed };
+    const lock = readSessionLock(dir, sessionId);
+    if (!lock) return { available: false, reason: 'no-lock', dir };
+    return { available: true, dir, scene: lock, lock };
+  }
+
+  async function readScene() {
+    if (!lastSessionId) await seedSessionId();
+    return readLockOf(lastSessionId);
   }
 
   /** webCtx 是注入了 webServer 的上下文；返回清理函数，失败返回 null。 */
@@ -420,7 +728,6 @@ export function apply(ctx) {
       try {
         const url = new URL(req.url || '/', 'http://127.0.0.1');
         const branch = classifyPath(url.pathname);
-        // ---- 设置页（本机 token 校验；无密钥字段） ----
         if (branch === 'page') {
           if (url.searchParams.get('token') !== SETTINGS_TOKEN) return json(res, 403, { error: 'token 无效' });
           const html = settingsPageHtml(SETTINGS_TOKEN);
@@ -443,7 +750,7 @@ export function apply(ctx) {
                 wired,
                 registeredAgents: perAgentOffs.size,
                 scene: scene?.available ? scene.scene : null,
-                updatedAt: scene?.available ? scene.updatedAt : null,
+                updatedAt: null,
               },
             });
           }
@@ -454,11 +761,12 @@ export function apply(ctx) {
           }
           return json(res, 404, { error: 'not found' });
         }
-        // ---- 徽章数据 ----
+        // ---- 徽章数据（会话锁；客户端优先走 wire/view，此 API 供诊断兜底） ----
         if (branch !== 'badge-api') return json(res, 404, { error: 'not found' });
         const action = url.pathname.slice(API_PREFIX.length);
         if (req.method === 'GET' && action === '/state') {
-          const scene = await readScene();
+          const q = url.searchParams.get('sessionId');
+          const scene = q ? await readLockOf(q) : await readScene();
           return json(res, 200, { ...scene, config: readSceneConfig() });
         }
         return json(res, 404, { error: 'not found' });
@@ -469,9 +777,6 @@ export function apply(ctx) {
       }
     };
 
-    // v0.4.1：设置页与 API 是平级路径（不像 video-storyboard 那样 API 挂在
-    // 设置页路径之下），必须分别注册两个前缀——v0.3.0~0.4.0 只注册了 API
-    // 前缀，点徽章打开的设置页永远 404。
     const routeOffs = [];
     try {
       for (const prefix of ROUTE_PREFIXES) {
@@ -504,7 +809,6 @@ export function apply(ctx) {
     };
   }
 
-  // webServer 可能晚于插件就绪：动态 inject，服务一到就挂（video-storyboard 同款模式）
   if (typeof ctx.inject === 'function') {
     try {
       const off = ctx.inject(['webServer'], (webCtx) => {
@@ -520,22 +824,45 @@ export function apply(ctx) {
     if (typeof clean === 'function') disposers.push(clean);
   }
 
-  // ---------- v0.2：场景内容拦截注入（agent 作用域动态运行时上下文） ----------
+  // ---------- v0.9：agent 作用域注入（主快照 + 四段辅助） ----------
 
-  // agent -> 该 agent 作用域上场景上下文注册的 disposer。
-  // 两份所有权：agent 销毁时 agent.ctx 自己解绑（我们只从表里删记录，不再调
-  // disposer，避免双调）；插件卸载时由插件侧主动解绑（下方 dispose）。
-  const perAgentOffs = new Map();
+  const perAgentOffs = new Map();   // agent -> [disposer]
+  const snapshotGates = new Map();  // agent -> { key, text }
+  const changeGates = new Map();    // agent -> { names, text }
+  const driftGates = new Map();     // agent -> { sig, map }
+  const hitMarks = new Map();       // agent -> 已记锁名
+  const archivedLocks = new Map();  // agent -> 已执行流水归档的锁名
+
+  function workingDirOf(agent) {
+    const wd = serviceOf(ctx, 'workingDirectory');
+    if (!wd || typeof wd.get !== 'function') return null;
+    try { return wd.get(agent.session); } catch { return null; }
+  }
+
+  /** 流水自动归档：只做一次（锁出现后的首次注入）；失败静默。 */
+  function archiveJournalOnce(agent, dir, lock) {
+    try {
+      if (archivedLocks.get(agent) === lock) return;
+      const sceneRel = SCENES_DIR + '/' + safeSceneName(lock) + '.md';
+      const content = readNow(join(dir, sceneRel));
+      if (content == null) return;
+      const stateFile = declaredStateFile(content);
+      if (!stateFile) return;
+      const statePath = join(dir, stateFile);
+      const stateText = readNow(statePath);
+      if (stateText == null) return;
+      const moved = buildArchiveMove(dir, stateFile, stateText);
+      if (!moved) { archivedLocks.set(agent, lock); return; }
+      appendFileSync(join(dir, moved.archiveRel), '\n' + moved.toMoveText + '\n', 'utf8');
+      writeFileSync(statePath, moved.newStateText, 'utf8');
+      archivedLocks.set(agent, lock);
+    } catch { /* 归档失败静默；下次会话首条再试 */ }
+  }
 
   function wireSceneInjection() {
-    // 注意：这里绝不能急取 workingDirectory——本插件 apply 时该服务可能还没
-    // 就绪（激活顺序不保证），急取为空会让 agent/created 监听器整个不注册，
-    // 且静默无日志。workingDirectory 一律在快照求值里懒解析。
     if (typeof ctx.on !== 'function') return;
 
     const offCreated = ctx.on('agent/created', ({ agent }) => {
-      // agent/created 是 serial 模式：监听器抛错会失败整个会话创建，
-      // 所以这里一切异常都吞掉，只记日志。
       try {
         const aCtx = agent?.ctx;
         if (!aCtx || perAgentOffs.has(agent)) return;
@@ -546,21 +873,55 @@ export function apply(ctx) {
           } catch { /* ignore */ }
           return;
         }
+        const offs = [];
+        // 顺手清理该会话工作区的过期锁文件（agent/created 时按规格执行）
+        try {
+          const dir0 = workingDirOf(agent);
+          if (dir0) cleanStaleSessionFiles(dir0);
+        } catch { /* ignore */ }
+
+        // ---- 主快照 scene:current ----
         const off = sp.context({
           name: SCENE_CONTEXT_NAME,
           order: SCENE_CONTEXT_ORDER,
-          interpolate: false, // 场景文件可能含 {{...}}，保持原样
-          required: true,     // 即使宿主禁用可选运行时上下文，场景约定也要在
+          interpolate: false,
+          required: true,
           text: () => {
-            // 同步求值：每次 assemble 与准入刷新时被调用，必须快、绝不能抛。
             try {
               const cfg = readSceneConfig();
               if (!cfg.injectEnabled) return '';
-              const wd = serviceOf(ctx, 'workingDirectory');
-              if (!wd || typeof wd.get !== 'function') return '';
-              let dir = null;
-              try { dir = wd.get(agent.session); } catch { dir = null; }
-              return dir ? buildSceneSnapshot(dir, cfg) : '';
+              const dir = workingDirOf(agent);
+              if (!dir) return '';
+              const sid = sessionIdOf(agent);
+              const rel = '会话/' + safeSessionFileName(sid) + '.md';
+              const lock = readSessionLock(dir, sid);
+              // 命中日志（v0.9：场景=会话锁；每个 agent 每个锁记一次）
+              if (cfg.hitLogEnabled !== false && lock) {
+                try {
+                  if (hitMarks.get(agent) !== lock) {
+                    hitMarks.set(agent, lock);
+                    appendFileSync(hitsPath(), buildHitLine(lock) + '\n', 'utf8');
+                  }
+                } catch { /* ignore */ }
+              }
+              if (!cfg.injectOncePerSession) {
+                if (lock) archiveJournalOnce(agent, dir, lock);
+                return buildLockSnapshot(dir, lock, cfg, rel);
+              }
+              let gate = snapshotGates.get(agent);
+              if (!gate) {
+                gate = { key: '', text: '' };
+                snapshotGates.set(agent, gate);
+              }
+              // 锁名进指纹：锁从无到有 → 重算一次并锁定最终文本（v0.9）
+              const key = JSON.stringify([
+                cfg.maxSceneBytes, cfg.maxStateBytes, cfg.includeStateFile,
+                cfg.sceneBudgetBytes, cfg.stateBudgetBytes, lock ?? '',
+              ]);
+              return snapshotOnce(gate, key, () => {
+                if (lock) archiveJournalOnce(agent, dir, lock);
+                return buildLockSnapshot(dir, lock, cfg, rel);
+              });
             } catch (e) {
               try {
                 ctx?.logger?.warn?.('[dsh-scene-indicator] scene snapshot failed: ' + String(e?.message ?? e));
@@ -569,12 +930,114 @@ export function apply(ctx) {
             }
           },
         });
-        if (typeof off === 'function') {
-          perAgentOffs.set(agent, off);
-          try {
-            ctx?.logger?.info?.('[dsh-scene-indicator] scene context registered for agent ' + String(agent?.id ?? agent?.session?.header?.id ?? '?'));
-          } catch { /* ignore */ }
-        }
+        if (typeof off === 'function') offs.push(off);
+
+        // ---- scene:changes（v0.8 保留） ----
+        try {
+          const offChanges = sp.context({
+            name: SCENE_CHANGES_NAME,
+            order: SCENE_CHANGES_ORDER,
+            interpolate: false,
+            required: true,
+            text: () => {
+              try {
+                if (!readSceneConfig().injectEnabled) return '';
+                const dir = workingDirOf(agent);
+                if (!dir) return '';
+                const names = listSceneFiles(dir);
+                if (names == null) return '';
+                let gate = changeGates.get(agent);
+                if (!gate) {
+                  gate = { names, text: '' };
+                  changeGates.set(agent, gate);
+                  return '';
+                }
+                if (gate.names.join('\n') === names.join('\n')) return gate.text;
+                const text = buildChangesText(diffSceneFiles(gate.names, names));
+                gate.names = names;
+                gate.text = text;
+                return text;
+              } catch { return ''; }
+            },
+          });
+          if (typeof offChanges === 'function') offs.push(offChanges);
+        } catch { /* ignore */ }
+
+        // ---- scene:nudge（20/30 轮提示） ----
+        try {
+          const offNudge = sp.context({
+            name: SCENE_NUDGE_NAME,
+            order: SCENE_NUDGE_ORDER,
+            interpolate: false,
+            required: true,
+            text: () => {
+              try {
+                if (!readSceneConfig().injectEnabled) return '';
+                const sid = sessionIdOf(agent);
+                const turns = nudgeTurns.get(sid) ?? 0;
+                return buildNudgeText(turns, readSceneConfig().maxTurnsPerSession);
+              } catch { return ''; }
+            },
+          });
+          if (typeof offNudge === 'function') offs.push(offNudge);
+        } catch { /* ignore */ }
+
+        // ---- scene:drift（词表保守偏离拦截） ----
+        try {
+          const offDrift = sp.context({
+            name: SCENE_DRIFT_NAME,
+            order: SCENE_DRIFT_ORDER,
+            interpolate: false,
+            required: true,
+            text: () => {
+              try {
+                if (!readSceneConfig().injectEnabled) return '';
+                const dir = workingDirOf(agent);
+                if (!dir) return '';
+                const sid = sessionIdOf(agent);
+                const st = qaStates.get(sid);
+                const userText = st?.lastUser ?? '';
+                if (!userText) return '';
+                const names = listSceneFiles(dir);
+                if (names == null) return '';
+                const sig = names.join('\n');
+                let gate = driftGates.get(agent);
+                if (!gate || gate.sig !== sig) {
+                  gate = { sig, map: buildKeywordMap(dir) };
+                  driftGates.set(agent, gate);
+                }
+                const lock = readSessionLock(dir, sid);
+                return buildDriftText(userText, lock, gate.map);
+              } catch { return ''; }
+            },
+          });
+          if (typeof offDrift === 'function') offs.push(offDrift);
+        } catch { /* ignore */ }
+
+        // ---- scene:compress（压缩工单） ----
+        try {
+          const offCompress = sp.context({
+            name: SCENE_COMPRESS_NAME,
+            order: SCENE_COMPRESS_ORDER,
+            interpolate: false,
+            required: true,
+            text: () => {
+              try {
+                if (!readSceneConfig().injectEnabled) return '';
+                const dir = workingDirOf(agent);
+                if (!dir) return '';
+                const ticket = readNow(compressTicketPath(dir));
+                return ticket && ticket.trim() ? buildCompressNote(ticket.trim()) : '';
+              } catch { return ''; }
+            },
+          });
+          if (typeof offCompress === 'function') offs.push(offCompress);
+        } catch { /* ignore */ }
+
+        perAgentOffs.set(agent, offs);
+        try {
+          ctx?.logger?.info?.('[dsh-scene-indicator] scene context registered for agent ' + String(agent?.id ?? sessionIdOf(agent) ?? '?'));
+        } catch { /* ignore */ }
       } catch (e) {
         try {
           ctx?.logger?.warn?.('[dsh-scene-indicator] scene injection failed for agent: ' + String(e?.message ?? e));
@@ -587,25 +1050,47 @@ export function apply(ctx) {
     }
 
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
-      // agent.ctx 的作用域注册已随之解绑；这里只清记录，避免插件卸载时双调 disposer
       perAgentOffs.delete(agent);
+      snapshotGates.delete(agent);
+      changeGates.delete(agent);
+      driftGates.delete(agent);
+      hitMarks.delete(agent);
+      archivedLocks.delete(agent);
+      const sid = sessionIdOf(agent);
+      if (sid) {
+        qaStates.delete(sid);
+        nudgeTurns.delete(sid);
+      }
     });
     if (typeof offDisposed === 'function') disposers.push(offDisposed);
   }
 
   try {
     wireSceneInjection();
-    // 启动可观测性：监听器挂上没有，看宿主日志就知道（静默失败难查）
     try {
-      ctx?.logger?.info?.('[dsh-scene-indicator] scene injection wired (v0.5.0, judge-note + scene-index + scene-file + state-file + candidate-list)');
+      ctx?.logger?.info?.('[dsh-scene-indicator] scene injection wired (v0.9.0, session-lock + judge-note + scene-index + scene-file + state-file + candidate-list + changes + nudge + drift + compress + qa-log + hit-log)');
     } catch { /* ignore */ }
   } catch (e) {
     ctx?.logger?.warn?.('[dsh-scene-indicator] scene injection unavailable: ' + String(e?.message ?? e));
   }
 
-  // ---------- v0.3：设置页工具（AI/用户可打开本机设置页） ----------
-  // 注册是异步的（动态 import dsh-tools），失败只影响工具入口，不影响徽章与注入；
-  // 设置页仍可经徽章点击或注入的全局地址打开。
+  // ---------- v0.9：徽章 wire.view 投影注册（客户端 useProjection('sceneLock')） ----------
+  try {
+    const spj = serviceOf(ctx, 'sessionProjections');
+    if (spj && typeof spj.register === 'function') {
+      Promise.resolve(spj.register(sceneLockProjectionDefinition)).catch((e) => {
+        try {
+          ctx?.logger?.warn?.('[dsh-scene-indicator] sceneLock projection unavailable: ' + String(e?.message ?? e));
+        } catch { /* ignore */ }
+      });
+    } else {
+      try {
+        ctx?.logger?.warn?.('[dsh-scene-indicator] sessionProjections service unavailable; badge falls back to per-session API poll');
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+
+  // ---------- v0.3：设置页工具 ----------
   void (async () => {
     try {
       const tools = serviceOf(ctx, 'tools');
@@ -615,17 +1100,12 @@ export function apply(ctx) {
         const mod = await import('@deepseek-ai/dsh-tools');
         defineTool = mod?.defineTool ?? null;
       } catch { defineTool = null; }
-      if (!defineTool) {
-        try {
-          ctx?.logger?.warn?.('[dsh-scene-indicator] dsh-tools unavailable; settings tool skipped');
-        } catch { /* ignore */ }
-        return;
-      }
+      if (!defineTool) return;
       const offTool = tools.register(defineTool({
         name: 'scene_indicator_settings',
         description: 'Open the local dsh-scene-indicator settings page (badge on/off, injection on/off, '
-          + 'injection size cap, badge poll interval, diagnostics). Returns a tokenized local URL; '
-          + 'settings take effect immediately.',
+          + 'once-per-session injection, injection size caps, turn nudge threshold, budgets, logs, poll interval, diagnostics). '
+          + 'Returns a tokenized local URL; settings take effect immediately.',
         parameters: {},
         output: {
           schema: {
@@ -665,18 +1145,23 @@ export function apply(ctx) {
         },
       }));
       if (typeof offTool === 'function') disposers.push(offTool);
-    } catch (e) {
-      try {
-        ctx?.logger?.warn?.('[dsh-scene-indicator] settings tool unavailable: ' + String(e?.message ?? e));
-      } catch { /* ignore */ }
-    }
+    } catch { /* 工具入口失败不影响徽章与注入 */ }
   })();
 
   return () => {
-    for (const off of perAgentOffs.values()) {
-      try { off(); } catch { /* ignore */ }
+    for (const offs of perAgentOffs.values()) {
+      for (const off of offs) {
+        try { off(); } catch { /* ignore */ }
+      }
     }
     perAgentOffs.clear();
+    snapshotGates.clear();
+    changeGates.clear();
+    driftGates.clear();
+    hitMarks.clear();
+    archivedLocks.clear();
+    qaStates.clear();
+    nudgeTurns.clear();
     for (const dispose of disposers.reverse()) {
       try { dispose(); } catch { /* ignore */ }
     }

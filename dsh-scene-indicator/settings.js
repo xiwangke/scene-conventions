@@ -10,19 +10,28 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-/** 默认值；与历史行为保持一致（V0 的 30s 轮询、8KB 注入上限）。 */
+/** 默认值；与历史行为保持一致（V0 的 30s 轮询；状态文件注入上限 2026-12-01 用户定 16KB）。 */
 export const DEFAULTS = Object.freeze({
   badgeEnabled: true,
   injectEnabled: true,
+  injectOncePerSession: true,
   maxSceneBytes: 8192,
-  maxStateBytes: 8192,
+  maxStateBytes: 16384,
   includeStateFile: true,
+  hitLogEnabled: true,
+  qaLogEnabled: true,
+  maxTurnsPerSession: 20,
+  sceneBudgetBytes: 4096,
+  stateBudgetBytes: 10240,
   pollMs: 30000,
 });
 
 export const LIMITS = Object.freeze({
   maxSceneBytes: { min: 1024, max: 65536 },
   maxStateBytes: { min: 512, max: 32768 },
+  maxTurnsPerSession: { min: 0, max: 100 },
+  sceneBudgetBytes: { min: 1024, max: 16384 },
+  stateBudgetBytes: { min: 2048, max: 32768 },
   pollMs: { min: 5000, max: 300000 },
 });
 
@@ -83,18 +92,13 @@ export function readSceneConfig(env = process.env) {
   const out = { ...DEFAULTS };
   if (typeof data.badgeEnabled === 'boolean') out.badgeEnabled = data.badgeEnabled;
   if (typeof data.injectEnabled === 'boolean') out.injectEnabled = data.injectEnabled;
+  if (typeof data.injectOncePerSession === 'boolean') out.injectOncePerSession = data.injectOncePerSession;
   if (typeof data.includeStateFile === 'boolean') out.includeStateFile = data.includeStateFile;
-  const mb = Number(data.maxSceneBytes);
-  if (Number.isInteger(mb) && mb >= LIMITS.maxSceneBytes.min && mb <= LIMITS.maxSceneBytes.max) {
-    out.maxSceneBytes = mb;
-  }
-  const sb = Number(data.maxStateBytes);
-  if (Number.isInteger(sb) && sb >= LIMITS.maxStateBytes.min && sb <= LIMITS.maxStateBytes.max) {
-    out.maxStateBytes = sb;
-  }
-  const pm = Number(data.pollMs);
-  if (Number.isInteger(pm) && pm >= LIMITS.pollMs.min && pm <= LIMITS.pollMs.max) {
-    out.pollMs = pm;
+  if (typeof data.hitLogEnabled === 'boolean') out.hitLogEnabled = data.hitLogEnabled;
+  if (typeof data.qaLogEnabled === 'boolean') out.qaLogEnabled = data.qaLogEnabled;
+  for (const key of ['maxSceneBytes', 'maxStateBytes', 'maxTurnsPerSession', 'sceneBudgetBytes', 'stateBudgetBytes', 'pollMs']) {
+    const n = Number(data[key]);
+    if (Number.isInteger(n) && n >= LIMITS[key].min && n <= LIMITS[key].max) out[key] = n;
   }
   return { ...out, path: configPath(env), exists, error };
 }
@@ -106,7 +110,10 @@ export function writeSceneConfig(patch = {}, env = process.env) {
   const next = { ...data };
   const badgeEnabled = bool(patch.badgeEnabled, 'badgeEnabled');
   const injectEnabled = bool(patch.injectEnabled, 'injectEnabled');
+  const injectOncePerSession = bool(patch.injectOncePerSession, 'injectOncePerSession');
   const includeStateFile = bool(patch.includeStateFile, 'includeStateFile');
+  const hitLogEnabled = bool(patch.hitLogEnabled, 'hitLogEnabled');
+  const qaLogEnabled = bool(patch.qaLogEnabled, 'qaLogEnabled');
   if (badgeEnabled !== undefined) {
     if (badgeEnabled === DEFAULTS.badgeEnabled) delete next.badgeEnabled;
     else next.badgeEnabled = badgeEnabled;
@@ -115,11 +122,23 @@ export function writeSceneConfig(patch = {}, env = process.env) {
     if (injectEnabled === DEFAULTS.injectEnabled) delete next.injectEnabled;
     else next.injectEnabled = injectEnabled;
   }
+  if (injectOncePerSession !== undefined) {
+    if (injectOncePerSession === DEFAULTS.injectOncePerSession) delete next.injectOncePerSession;
+    else next.injectOncePerSession = injectOncePerSession;
+  }
   if (includeStateFile !== undefined) {
     if (includeStateFile === DEFAULTS.includeStateFile) delete next.includeStateFile;
     else next.includeStateFile = includeStateFile;
   }
-  for (const key of ['maxSceneBytes', 'maxStateBytes', 'pollMs']) {
+  if (hitLogEnabled !== undefined) {
+    if (hitLogEnabled === DEFAULTS.hitLogEnabled) delete next.hitLogEnabled;
+    else next.hitLogEnabled = hitLogEnabled;
+  }
+  if (qaLogEnabled !== undefined) {
+    if (qaLogEnabled === DEFAULTS.qaLogEnabled) delete next.qaLogEnabled;
+    else next.qaLogEnabled = qaLogEnabled;
+  }
+  for (const key of ['maxSceneBytes', 'maxStateBytes', 'maxTurnsPerSession', 'sceneBudgetBytes', 'stateBudgetBytes', 'pollMs']) {
     if (patch[key] === undefined) continue;
     if (patch[key] === '' || patch[key] === null) {
       delete next[key];
